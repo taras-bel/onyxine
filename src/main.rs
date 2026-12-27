@@ -507,8 +507,9 @@ fn invalid_message_role_response(err: &InvalidMessageRole) -> axum::response::Re
 }
 
 /// Builder for server-rendered prompt segments. The only public constructors
-/// are deliberately asymmetric: `lit` is for fixed trusted template literals
-/// and may parse special tokens, while `user` is for every client-controlled
+/// are deliberately asymmetric: `lit` is for trusted template markup (fixed
+/// server literals, or the explicitly pre-rendered raw-prompt contract) and
+/// may parse special tokens, while `user` is for every client-controlled
 /// string and never does. Adjacent pieces of the same class merge exactly as
 /// the previous tuple renderer did, so tokenization behavior is unchanged.
 #[derive(Default)]
