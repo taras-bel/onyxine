@@ -4016,19 +4016,51 @@ async fn ready_q4(
 struct Q4Session {
     st: onyxine::qwen4exp::Q4State,
     processed: Vec<u32>,
-    /// Byte-exact text representation of `processed` for prefix alignment:
-    /// the last prompt text plus every generated token's decoded bytes.
-    /// Reuse compares at TEXT level because retokenizing the assistant's
-    /// own output is not id-injective at BPE merge boundaries — the ids
-    /// diverge even when the conversation text is byte-identical, and the
-    /// id-level LCP then throws away a perfectly reusable session.
+    /// Byte-exact text representation of `processed`, retained for the
+    /// checkpoint/session work in T5-10. T5-06 alignment itself is purely
+    /// token-space: the canonical full-prompt encoding is the only token
+    /// sequence compared here, so suffix retokenization cannot diverge at
+    /// a BPE merge boundary.
     text_form: Vec<u8>,
     /// Prompt-end rewind checkpoint captured when the last prefill finished.
     /// Agentic clients do not byte-echo the generation (think re-channeling,
-    /// markup normalization), so full-text alignment almost never engages
-    /// for them — but their static prefix is stable, and rewinding to the
-    /// prompt end re-prefills only the generation echo + new content.
+    /// markup normalization), so their reusable point is usually this end-
+    /// of-prompt state rather than the live end after generated tokens.
     ckpt: Option<onyxine::qwen4exp::PromptCkpt>,
+    /// Logits at the exact checkpoint position. They make regeneration of
+    /// the same prompt a cache hit instead of a full reset: the recurrent
+    /// checkpoint alone is insufficient to sample when the prefill suffix
+    /// is empty.
+    ckpt_logits: Vec<f32>,
+    /// Logits at the live end of `processed` after the last successful job.
+    /// Same empty-suffix rule for an exact repeat of the whole state.
+    last_logits: Vec<f32>,
+    /// Isolated conversation key occupying the single KV slot. Switching
+    /// keys is a hard state reset in T5-06; snapshot/LRU resurrection is
+    /// deliberately deferred to the full SessionSnapshot design in T5-10.
+    session_key: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q4ReuseMode {
+    Reset,
+    LiveAppend,
+    LiveExact,
+    CkptReplay,
+    CkptExact,
+}
+
+/// The wire/driver shared part of session admission. It is computed on the
+/// driver thread after the job is dequeued — before the HTTP handler may
+/// create the SSE response — so `cache_reset` and `cached_tokens` describe
+/// the state transition that actually happens, not a guess made while other
+/// queued generations could still mutate the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Q4Plan {
+    lcp: usize,
+    reused: usize,
+    cache_reset: bool,
+    mode: Q4ReuseMode,
 }
 
 struct Q4Job {
@@ -4036,6 +4068,172 @@ struct Q4Job {
     segments: Vec<(String, bool)>,
     params: onyxine::sample::GenParams,
     tx: tokio::sync::mpsc::Sender<StreamMsg>,
+    session_key: String,
+    plan_tx: Option<tokio::sync::oneshot::Sender<Q4Plan>>,
+}
+
+/// Pure alignment oracle for the serialized qwen4exp session. It deliberately
+/// has no engine access: the driver uses the result to mutate state, while
+/// unit tests can adversarially exercise every boundary without CUDA.
+///
+/// Reuse is possible only at positions whose recurrent state is actually
+/// known: the live end of `processed`, or the prompt-end checkpoint. KV
+/// positions before an arbitrary LCP may be immutable, but GDN/PLE state is
+/// not — truncating to such an LCP would be silent corruption until the
+/// periodic-checkpoint design in T5-10 exists.
+fn q4_alignment_decision(
+    ids: &[u32],
+    processed: &[u32],
+    ckpt_tokens: Option<usize>,
+    has_live_logits: bool,
+    has_ckpt_logits: bool,
+) -> Q4Plan {
+    let lcp = ids
+        .iter()
+        .zip(processed.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut mode = Q4ReuseMode::Reset;
+    let mut reused = 0usize;
+
+    if !ids.is_empty() && !processed.is_empty() {
+        if lcp == processed.len() && lcp < ids.len() {
+            // Pure append at the live end: no rewind at all.
+            mode = Q4ReuseMode::LiveAppend;
+            reused = lcp;
+        } else if lcp == processed.len() && ids.len() == processed.len() && has_live_logits {
+            // Exact repeat of the whole state. The stored end logits are the
+            // missing piece that makes an empty prefill suffix meaningful.
+            mode = Q4ReuseMode::LiveExact;
+            reused = lcp;
+        }
+        if mode == Q4ReuseMode::Reset {
+            if let Some(c) = ckpt_tokens {
+                if c <= lcp && c < ids.len() {
+                    // Rewind to the valid recurrent checkpoint and replay only
+                    // canonical prompt tokens after it. This covers both edited
+                    // generations and truncation back past the live end.
+                    mode = Q4ReuseMode::CkptReplay;
+                    reused = c;
+                } else if c == ids.len() && c <= lcp && has_ckpt_logits {
+                    // Regenerate from exactly the prompt end: recurrent state
+                    // plus the logits at that position, zero prompt recompute.
+                    mode = Q4ReuseMode::CkptExact;
+                    reused = c;
+                }
+            }
+        }
+    }
+    Q4Plan {
+        lcp,
+        reused,
+        // Fixed T5-06 wire rule: 1 means this request could not reuse any
+        // cached prefix and the slot was (re)created/reset; 0 means a real
+        // token prefix was reused. Initial creation therefore reports 1 —
+        // it is honest about the absence of a cache hit.
+        cache_reset: reused == 0,
+        mode,
+    }
+}
+
+/// Reset only the model state, not the session key. Keeping the key is
+/// deliberate: after an error the slot is empty but still owned by the same
+/// conversation; a later key switch is what must force isolation.
+fn q4_reset_session(eng: &onyxine::qwen4exp::Q4Exp, sess: &mut Q4Session) {
+    sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
+    sess.processed.clear();
+    sess.text_form.clear();
+    sess.ckpt = None;
+    sess.ckpt_logits.clear();
+    sess.last_logits.clear();
+}
+
+/// Driver-side session admission. This function performs the actual key
+/// isolation, reset and checkpoint rewind before the plan is sent back to
+/// the HTTP handler, so response headers cannot promise a reuse that a later
+/// restore failure then silently turns into a reset.
+fn q4_prepare_session(
+    eng: &onyxine::qwen4exp::Q4Exp,
+    sess: &mut Q4Session,
+    ids: &[u32],
+    session_key: &str,
+) -> Q4Plan {
+    if sess.session_key.as_deref() != Some(session_key) {
+        if sess.session_key.is_some() {
+            eprintln!("[q4job] session-key switch — full KV reset");
+        }
+        q4_reset_session(eng, sess);
+        sess.session_key = Some(session_key.to_string());
+    }
+    let ckpt_tokens = sess.ckpt.as_ref().map(|c| c.prompt_tokens);
+    let mut plan = q4_alignment_decision(
+        ids,
+        &sess.processed,
+        ckpt_tokens,
+        !sess.last_logits.is_empty(),
+        !sess.ckpt_logits.is_empty(),
+    );
+    match plan.mode {
+        Q4ReuseMode::Reset => {
+            q4_reset_session(eng, sess);
+        }
+        Q4ReuseMode::CkptReplay | Q4ReuseMode::CkptExact => {
+            if let Some(ckpt) = sess.ckpt.take() {
+                match eng.restore_prompt_ckpt(&mut sess.st, &ckpt) {
+                    Ok(()) => {
+                        sess.processed.truncate(ckpt.prompt_tokens);
+                        // The live end moved backwards; end logits are no
+                        // longer valid. Checkpoint logits are the valid pair
+                        // for the restored state.
+                        sess.last_logits.clear();
+                        eprintln!("[q4job] ckpt-rewind to {} tokens", ckpt.prompt_tokens);
+                    }
+                    Err(e) => {
+                        eprintln!("[q4job] ckpt-rewind failed: {e} — full reset");
+                        q4_reset_session(eng, sess);
+                        plan.mode = Q4ReuseMode::Reset;
+                        plan.reused = 0;
+                        plan.cache_reset = true;
+                    }
+                }
+            } else {
+                q4_reset_session(eng, sess);
+                plan.mode = Q4ReuseMode::Reset;
+                plan.reused = 0;
+                plan.cache_reset = true;
+            }
+        }
+        Q4ReuseMode::LiveAppend | Q4ReuseMode::LiveExact => {}
+    }
+    plan
+}
+
+/// Session-key resolution contract. `x-onyxine-session` is the canonical
+/// post-rebrand header; `x-tensorhive-session` remains a transition alias
+/// because the T5 contract was written before the rename. Either explicit
+/// header wins over OpenAI's soft `user` key; absence means one shared
+/// `"default"` conversation, exactly as before.
+fn q4_session_key(headers: &axum::http::HeaderMap, body: &serde_json::Value) -> String {
+    for name in ["x-onyxine-session", "x-tensorhive-session"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            if !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    body.get("user")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+/// Emit the cache-transition contract on qwen4exp responses. Both names are
+/// emitted during the rename transition; their values are always identical.
+fn q4_insert_cache_headers(resp: &mut axum::response::Response, plan: Q4Plan) {
+    let hv = axum::http::HeaderValue::from_static(if plan.cache_reset { "1" } else { "0" });
+    resp.headers_mut().insert("x-onyxine-cache-reset", hv.clone());
+    resp.headers_mut().insert("x-tensorhive-cache-reset", hv);
 }
 
 // ---- T5-03: stalled-client isolation -------------------------------------
@@ -4212,6 +4410,10 @@ struct Q4Server {
     /// T5-06 disconnect policy: false = cancel generation at the next
     /// prefill/decode checkpoint when the client goes away.
     continue_on_disconnect: bool,
+    /// qwen4exp owns one persistent session slot and therefore computes a
+    /// driver-side reuse/reset plan per job. mistral5 reuses the transport
+    /// types but resets every job and does not emit session-cache headers.
+    q4_sessioned: bool,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -4354,6 +4556,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         health,
         limiter: std::sync::Arc::new(InflightLimiter::from_env()),
         continue_on_disconnect: sec.continue_on_disconnect,
+        q4_sessioned: false,
     });
     let app = secured_app(
         state,
@@ -4572,6 +4775,9 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 processed: Vec::new(),
                 text_form: Vec::new(),
                 ckpt: None,
+                ckpt_logits: Vec::new(),
+                last_logits: Vec::new(),
+                session_key: None,
             };
             driver_health.set_phase(EnginePhase::Ready);
             eprintln!("[qwen4exp-server] driver ready");
@@ -4582,7 +4788,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 // a quiet server must heartbeat or it reads as wedged after
                 // the staleness bound — caught live: fresh server went 503
                 // "heartbeat stale" 90 s after finishing the weight load.
-                let job = match job_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                let mut job = match job_rx.recv_timeout(std::time::Duration::from_secs(60)) {
                     Ok(j) => j,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         driver_health.tick();
@@ -4594,9 +4800,38 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 // 60-second prefill is alive, one that stopped ticking mid-
                 // stream is not. Panic containment: one poisoned job must not
                 // leave the port serving forever with a dead engine behind it.
+                // A client already gone while the job was queued must not
+                // mutate the single KV slot: especially after a key switch,
+                // admission itself is destructive in the reset-only T5-06
+                // model. Skip cleanly before touching the session; with
+                // --continue-on-disconnect there is no cancel flag and this
+                // branch is never taken.
+                if job
+                    .params
+                    .cancel
+                    .as_ref()
+                    .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    eprintln!("[q4job] skipped before admission: client disconnected while queued");
+                    job_send_terminal(&job.tx, StreamMsg::End);
+                    driver_health.tick();
+                    continue;
+                }
+                // Session admission is inside the catch as well: a checkpoint
+                // restore panic must not strand the handler waiting for its
+                // plan or leave the port falsely healthy.
                 let tick = driver_health.clone();
+                let plan_tx = job.plan_tx.take();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, &driver_health, |bytes| {
+                    let plan = q4_prepare_session(&eng, &mut sess, &job.ids, &job.session_key);
+                    if let Some(tx) = plan_tx {
+                        // The handler may already be gone; that is not a job
+                        // failure. Its cancel flag decides whether continuing
+                        // is useful (session warm-up) or wasted work.
+                        let _ = tx.send(plan);
+                    }
+                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, plan, &driver_health, |bytes| {
                         tick.tick();
                         job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
                     })
@@ -4613,17 +4848,12 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                         // request must meet a pristine session, not a half-
                         // consumed one. Cancel resets inside q4_drive already;
                         // every other error path resets here.
-                        sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
-                        sess.processed.clear();
-                        sess.text_form.clear();
-                        sess.ckpt = None;
+                        eprintln!("[q4job] error: {e} — session reset");
+                        q4_reset_session(&eng, &mut sess);
                         job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
                     }
                     Err(_) => {
-                        sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
-                        sess.processed.clear();
-                        sess.text_form.clear();
-                        sess.ckpt = None;
+                        q4_reset_session(&eng, &mut sess);
                         job_send_terminal(&job.tx, StreamMsg::Err("engine panicked mid-generation".to_string()));
                         job_send_terminal(&job.tx, StreamMsg::End);
                         driver_health.set_phase(EnginePhase::Failed(
@@ -4651,6 +4881,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         health,
         limiter: std::sync::Arc::new(InflightLimiter::from_env()),
         continue_on_disconnect: sec.continue_on_disconnect,
+        q4_sessioned: true,
     });
     let app = secured_app(
         state,
@@ -4720,89 +4951,35 @@ fn q4_drive(
     ids: &[u32],
     segments: &[(String, bool)],
     params: &onyxine::sample::GenParams,
+    plan: Q4Plan,
     health: &ServerHealth,
     mut sink: impl FnMut(&[u8]) -> bool,
 ) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
 
-    // T5-06 unified token-space alignment. `ids` is the canonical encoding
-    // of the WHOLE rendered prompt in one pass, so the prefill suffix is
-    // always a slice of it — never a separate re-tokenization of suffix
-    // segments, which diverged at BPE merge boundaries and miscounted
-    // prompt_tokens (spec oracle: processed + suffix == encode(full_text)).
-    // Rollback points are the only positions the recurrent GDN state can
-    // honestly occupy: the live end of processed (pure append — no rewind
-    // at all) and the prompt-end checkpoint. Anything else is a full reset;
-    // tokens.truncate(lcp) without recurrent-state restore is not a valid
-    // rollback for a hybrid model.
+    // Session admission/rewind already happened in q4_prepare_session on
+    // this same driver thread. `ids` is the canonical encoding of the WHOLE
+    // rendered prompt in one pass, so the prefill suffix is always a slice
+    // of it — never a separate re-tokenization of suffix segments.
     let prompt_text: Vec<u8> = segments.iter().flat_map(|(t, _)| t.as_bytes().iter().copied()).collect();
-    let lcp = ids
-        .iter()
-        .zip(sess.processed.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut rewind_ckpt = false;
-    let mut delta_start = if sess.processed.is_empty() || ids.is_empty() {
-        0
-    } else if lcp == sess.processed.len() && lcp < ids.len() {
-        // Pure append at the live state position — the fast path of both
-        // the GUI echo-append and agentic history extension.
-        lcp
-    } else if lcp == ids.len() {
-        // Exact repeat: with no prompt token consumed there are no logits
-        // to seed sampling from, and the position bookkeeping would desync.
-        0
-    } else {
-        // Divergence inside the processed range. The checkpoint is usable
-        // only when it does not reach past the divergence — a state that
-        // forwarded tokens absent from the new prompt is not reuse, it is
-        // silent context corruption.
-        match &sess.ckpt {
-            Some(ckpt) if ckpt.prompt_tokens <= lcp && ckpt.prompt_tokens < ids.len() => {
-                rewind_ckpt = true;
-                ckpt.prompt_tokens
-            }
-            _ => 0,
-        }
-    };
-    if delta_start == 0 {
-        sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
-        sess.processed.clear();
-        sess.text_form.clear();
-        sess.ckpt = None;
-    } else if rewind_ckpt {
-        let ckpt = sess.ckpt.take().expect("rewind_ckpt implies checkpoint");
-        match eng.restore_prompt_ckpt(&mut sess.st, &ckpt) {
-            Ok(()) => {
-                sess.processed.truncate(ckpt.prompt_tokens);
-                eprintln!("[q4job] ckpt-rewind to {} tokens", ckpt.prompt_tokens);
-            }
-            Err(e) => {
-                eprintln!("[q4job] ckpt-rewind failed: {e} — full reset");
-                sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
-                sess.processed.clear();
-                sess.text_form.clear();
-                sess.ckpt = None;
-                delta_start = 0;
-            }
-        }
-    }
     if onyxine::envcfg::var_os("REUSEDBG").is_some() && !sess.processed.is_empty() {
-        eprintln!("[reusedbg] lcp={} processed={} ids={} delta_start={} rewind_ckpt={}",
-            lcp, sess.processed.len(), ids.len(), delta_start, rewind_ckpt);
+        eprintln!("[reusedbg] lcp={} processed={} ids={} delta_start={} mode={:?}",
+            plan.lcp, sess.processed.len(), ids.len(), plan.reused, plan.mode);
     }
-    let reused = delta_start;
-    // the token sequence this drive will prefill: normally the tail of the
-    // caller-encoded ids; with text alignment the freshly-encoded suffix
-    // One canonical tokenization, one honest slice: no re-encode of the
-    // suffix, so processed + prefill == ids by construction (the T5-06
-    // oracle the old segment-splitting path violated at merge boundaries).
-    let prefill_ids: Vec<u32> = ids[delta_start..].to_vec();
+    let reused = plan.reused;
+    let prefill_ids: Vec<u32> = ids[reused..].to_vec();
 
     let t_drive = std::time::Instant::now();
     let nprefill = prefill_ids.len();
     eprintln!("[q4job] start: ids={} reused={} prefill={} processed={}", ids.len(), reused, nprefill, sess.processed.len());
-    let mut logits = Vec::new();
+    let mut logits = match plan.mode {
+        Q4ReuseMode::LiveExact => sess.last_logits.clone(),
+        Q4ReuseMode::CkptExact => sess.ckpt_logits.clone(),
+        _ => Vec::new(),
+    };
+    if nprefill == 0 && logits.is_empty() {
+        anyhow::bail!("internal error: zero-length prefill without reusable logits");
+    }
     let mut pf = 0usize;
     // Windowed prefill: chunks of up to win_n positions through forward_win
     // instead of the strictly-sequential loop. Besides the kernel-launch
@@ -4836,10 +5013,7 @@ fn q4_drive(
         if hit {
             // Cancel mid-prefill leaves text_form/ckpt/GDN bookkeeping in
             // no coherent state — the only honest session is a fresh one.
-            sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
-            sess.processed.clear();
-            sess.text_form.clear();
-            sess.ckpt = None;
+            q4_reset_session(eng, sess);
         }
         hit
     };
@@ -4885,6 +5059,11 @@ fn q4_drive(
         c.prompt_tokens = sess.processed.len();
         c
     });
+    // The checkpoint is useful for regeneration only together with the
+    // next-token distribution at that exact position. Without these logits
+    // an empty suffix would have nothing to sample from and would fall back
+    // to the very full-reset behavior T5-06 exists to remove.
+    sess.ckpt_logits = if sess.ckpt.is_some() { logits.clone() } else { Vec::new() };
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }
@@ -4926,7 +5105,12 @@ fn q4_drive(
         }
         if good > 0 {
             let chunk: Vec<u8> = pending.drain(..good).collect();
-            if !sink(&chunk) {
+            if !sink(&chunk) && params.cancel.is_some() {
+                // With cancellation semantics a closed receiver means the
+                // client is gone and this generation is useless. Without
+                // them (--continue-on-disconnect) the same closed receiver is
+                // expected after disconnect: output is simply undeliverable,
+                // while the generation still warms the session cache.
                 finish = "stop";
                 break;
             }
@@ -4956,6 +5140,11 @@ fn q4_drive(
         sink(&rest);
     }
     eprintln!("[q4job] done: finish={finish} generated={generated} in {:.1}s", t_drive.elapsed().as_secs_f64());
+    // Successful completion leaves `logits` exactly at the end of the
+    // processed token stream in every finish discipline: stop tokens are not
+    // forwarded, byte-stop/length tokens are. This is what makes an exact
+    // repeat of the whole state a cache hit instead of a pathological reset.
+    sess.last_logits = logits.clone();
     Ok((reused + nprefill, generated, finish, reused))
 }
 
@@ -4967,6 +5156,7 @@ async fn q4_run_request(
     chat: bool,
     stream: bool,
     include_usage: bool,
+    session_key: String,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
@@ -4991,17 +5181,40 @@ async fn q4_run_request(
         Err(resp) => return resp,
     };
     // Queue the job; concurrent requests serialize inside the channel in
-    // arrival order. 128 chunks of backlog is minutes of generated text —
-    // a client slower than that has effectively disconnected anyway.
+    // arrival order. qwen4exp additionally receives a one-shot plan channel:
+    // the driver computes key isolation/LCP/reset at dequeue time and the
+    // handler waits for it before response headers exist. Guessing at enqueue
+    // time would be wrong whenever an earlier queued generation changes the
+    // session endpoint.
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(128);
-    if state.job_tx.send(Q4Job { ids, segments, params, tx }).is_err() {
+    let (plan_tx, plan_rx) = if state.q4_sessioned {
+        let (ptx, prx) = tokio::sync::oneshot::channel();
+        (Some(ptx), Some(prx))
+    } else {
+        (None, None)
+    };
+    if state
+        .job_tx
+        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx })
+        .is_err()
+    {
         return error_driver_down("generation failed: driver thread is not running");
     }
+    // This guard must cover both the pre-plan wait and the response body.
+    // For streaming it is moved into the SSE closure below; for non-stream
+    // it simply lives until the terminal channel message is consumed.
+    let cancel_guard = CancelOnDrop(cancel.clone());
+    let plan = if let Some(prx) = plan_rx {
+        match prx.await {
+            Ok(p) => Some(p),
+            Err(_) => return error_driver_down("generation failed: driver thread is not running"),
+        }
+    } else {
+        None
+    };
     if !stream {
         let _permit = permit;
-        // Fires either way — but after normal completion the job is done,
-        // so the flag is a no-op then; mid-await it is the cancellation.
-        let _cancel_guard = CancelOnDrop(cancel.clone());
+        let _cancel_alive = &cancel_guard;
         let mut rx = rx;
         let mut text = String::new();
         let mut usage = (0usize, 0usize, 0usize);
@@ -5015,7 +5228,13 @@ async fn q4_run_request(
                 StreamMsg::Finish(f) => {
                     finish = f;
                 }
-                StreamMsg::Err(e) => return error_json(&format!("generation failed: {e}")),
+                StreamMsg::Err(e) => {
+                    let mut resp = error_json(&format!("generation failed: {e}"));
+                    if let Some(p) = plan {
+                        q4_insert_cache_headers(&mut resp, p);
+                    }
+                    return resp;
+                }
                 StreamMsg::End => break,
                 _ => {}
             }
@@ -5044,7 +5263,11 @@ async fn q4_run_request(
                 "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
             })
         };
-        return axum::Json(body).into_response();
+        let mut resp = axum::Json(body).into_response();
+        if let Some(p) = plan {
+            q4_insert_cache_headers(&mut resp, p);
+        }
+        return resp;
     }
     // T5-05: every chunk carries the same id/created/model envelope as the
     // non-stream object — clients correlate chunks to responses by them.
@@ -5058,8 +5281,8 @@ async fn q4_run_request(
     // generation as a completed one (T5-05).
     // The cancel guard is a closure CAPTURE, not a per-message local: it
     // must die with the stream itself (client gone or stream consumed),
-    // or every chunk would set the flag on its own drop.
-    let cancel_guard = CancelOnDrop(cancel.clone());
+    // or every chunk would set the flag on its own drop. It already covered
+    // the pre-plan wait above and is moved here without changing ownership.
     let mut stream_failed = false;
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
         // The reservation lives exactly as long as this stream: SSE end or
@@ -5147,23 +5370,29 @@ async fn q4_run_request(
     // T5-02: comment keep-alives every 10 s — a long prefill or a quiet
     // stretch must not let proxies/clients idle-timeout the connection.
     // SSE parsers ignore `:` comments by spec.
-    axum::response::sse::Sse::new(stream)
+    let mut resp = axum::response::sse::Sse::new(stream)
         .keep_alive(
             axum::response::sse::KeepAlive::new()
                 .interval(std::time::Duration::from_secs(10))
                 .text("keep-alive"),
         )
-        .into_response()
+        .into_response();
+    if let Some(p) = plan {
+        q4_insert_cache_headers(&mut resp, p);
+    }
+    resp
 }
 
 async fn q4_chat_completions(
     axum::extract::State(state): axum::extract::State<Q4ServerState>,
     req: axum::extract::Request,
 ) -> axum::response::Response {
+    let headers = req.headers().clone();
     let body = match openai_body(req).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    let session_key = q4_session_key(&headers, &body);
     let segments = render_segments(&body, &state.template);
     let params = match params_from_validated(&body, 0.0) {
         Ok(p) => p,
@@ -5180,17 +5409,19 @@ async fn q4_chat_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, true, stream, include_usage).await
+    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key).await
 }
 
 async fn q4_completions(
     axum::extract::State(state): axum::extract::State<Q4ServerState>,
     req: axum::extract::Request,
 ) -> axum::response::Response {
+    let headers = req.headers().clone();
     let body = match openai_body(req).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    let session_key = q4_session_key(&headers, &body);
     let segments = render_segments(&body, &state.template);
     let params = match params_from_validated(&body, 0.0) {
         Ok(p) => p,
@@ -5207,7 +5438,7 @@ async fn q4_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, false, stream, include_usage).await
+    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key).await
 }
 
 async fn chat_completions(
@@ -6071,6 +6302,114 @@ fn stream_completion(
                 .text("keep-alive"),
         )
         .into_response()
+}
+
+#[cfg(test)]
+mod t506_tests {
+    use super::*;
+
+    #[test]
+    fn q4_alignment_modes_cover_live_checkpoint_and_reset_boundaries() {
+        let processed = [1, 2, 3, 4, 5];
+
+        // Empty/cold state: honestly a reset/no-cache response.
+        let p = q4_alignment_decision(&[1], &[], None, false, false);
+        assert_eq!(p.mode, Q4ReuseMode::Reset);
+        assert_eq!(p.reused, 0);
+        assert!(p.cache_reset);
+
+        // Pure append uses the live end and rewinds nothing.
+        let p = q4_alignment_decision(&[1, 2, 3, 4, 5, 6], &processed, Some(3), true, true);
+        assert_eq!(p.mode, Q4ReuseMode::LiveAppend);
+        assert_eq!(p.reused, 5);
+        assert!(!p.cache_reset);
+
+        // Exact repeat of the whole live state is a hit only when end logits
+        // exist; otherwise an empty suffix would have nothing to sample.
+        let p = q4_alignment_decision(&processed, &processed, Some(3), true, true);
+        assert_eq!(p.mode, Q4ReuseMode::LiveExact);
+        assert_eq!(p.reused, 5);
+        assert!(!p.cache_reset);
+
+        // Without live logits the same shape can still rewind to the valid
+        // checkpoint and replay the canonical suffix tokens.
+        let p = q4_alignment_decision(&processed, &processed, Some(3), false, true);
+        assert_eq!(p.mode, Q4ReuseMode::CkptReplay);
+        assert_eq!(p.reused, 3);
+        assert!(!p.cache_reset);
+
+        // Truncation within the generated tail also replays from checkpoint;
+        // arbitrary LCP truncation is deliberately not invented for the GDN
+        // recurrent state.
+        let p = q4_alignment_decision(&[1, 2, 3, 4], &processed, Some(3), true, true);
+        assert_eq!(p.mode, Q4ReuseMode::CkptReplay);
+        assert_eq!(p.reused, 3);
+
+        // Divergence after the checkpoint is safe: the checkpoint never saw
+        // the divergent token, so replay is honest reuse.
+        let p = q4_alignment_decision(&[1, 2, 3, 9], &processed, Some(3), true, true);
+        assert_eq!(p.mode, Q4ReuseMode::CkptReplay);
+        assert_eq!(p.reused, 3);
+
+        // Divergence before the checkpoint invalidates it: keeping that state
+        // would silently mix two conversations.
+        let p = q4_alignment_decision(&[1, 9, 3, 4], &processed, Some(3), true, true);
+        assert_eq!(p.mode, Q4ReuseMode::Reset);
+        assert_eq!(p.reused, 0);
+        assert!(p.cache_reset);
+
+        // Regenerating exactly from prompt end is a zero-prefill hit only
+        // when checkpoint logits were captured with the recurrent state.
+        let p = q4_alignment_decision(&[1, 2, 3], &processed, Some(3), true, true);
+        assert_eq!(p.mode, Q4ReuseMode::CkptExact);
+        assert_eq!(p.reused, 3);
+        assert!(!p.cache_reset);
+        let p = q4_alignment_decision(&[1, 2, 3], &processed, Some(3), true, false);
+        assert_eq!(p.mode, Q4ReuseMode::Reset);
+        assert!(p.cache_reset);
+    }
+
+    #[test]
+    fn q4_session_key_priority_is_canonical_legacy_user_default() {
+        let mut headers = axum::http::HeaderMap::new();
+        let body = serde_json::json!({"user": "body-user"});
+        assert_eq!(q4_session_key(&headers, &body), "body-user");
+        assert_eq!(q4_session_key(&headers, &serde_json::json!({})), "default");
+
+        headers.insert("x-tensorhive-session", axum::http::HeaderValue::from_static("legacy"));
+        assert_eq!(q4_session_key(&headers, &body), "legacy");
+
+        headers.insert("x-onyxine-session", axum::http::HeaderValue::from_static("canonical"));
+        assert_eq!(q4_session_key(&headers, &body), "canonical");
+
+        // An empty canonical header must not shadow the usable legacy/user
+        // key; absence and emptiness are the same contract hole.
+        headers.insert("x-onyxine-session", axum::http::HeaderValue::from_static(""));
+        assert_eq!(q4_session_key(&headers, &body), "legacy");
+    }
+
+    #[test]
+    fn q4_cache_headers_are_dual_branded_and_equal() {
+        let mut resp = axum::response::Response::new(axum::body::Body::empty());
+        q4_insert_cache_headers(&mut resp, Q4Plan {
+            lcp: 0,
+            reused: 4,
+            cache_reset: false,
+            mode: Q4ReuseMode::LiveAppend,
+        });
+        assert_eq!(resp.headers().get("x-onyxine-cache-reset").unwrap(), "0");
+        assert_eq!(resp.headers().get("x-tensorhive-cache-reset").unwrap(), "0");
+
+        let mut resp = axum::response::Response::new(axum::body::Body::empty());
+        q4_insert_cache_headers(&mut resp, Q4Plan {
+            lcp: 0,
+            reused: 0,
+            cache_reset: true,
+            mode: Q4ReuseMode::Reset,
+        });
+        assert_eq!(resp.headers().get("x-onyxine-cache-reset").unwrap(), "1");
+        assert_eq!(resp.headers().get("x-tensorhive-cache-reset").unwrap(), "1");
+    }
 }
 
 #[cfg(test)]

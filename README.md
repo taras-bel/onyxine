@@ -74,6 +74,22 @@ The server exposes `/v1/chat/completions` and `/v1/completions` with SSE
 streaming. qwen4exp models run serialized single-session (the personal-use
 shape); generic-architecture models get continuous batching.
 
+qwen4exp session/cache contract:
+
+- Conversation isolation key: `x-onyxine-session` (canonical), transition
+  alias `x-tensorhive-session`, then the OpenAI `user` field, otherwise
+  `"default"`. Explicit headers win over `user`.
+- There is one active KV slot. Switching keys performs a full reset rather
+  than mixing conversations; multi-session snapshot resurrection is future
+  work, not silent partial reuse.
+- Responses emit both `x-onyxine-cache-reset` and legacy
+  `x-tensorhive-cache-reset` with the same value: `1` for a cold/reset cache
+  and `0` when a real token prefix was reused. `usage.prompt_tokens_details.cached_tokens`
+  reports that actual reused prefix length.
+- Disconnects cancel generation by default at prefill/decode checkpoints.
+  `--continue-on-disconnect` keeps the job running after the client leaves
+  so its completed prefix still warms the session cache.
+
 ## Requirements
 
 - **Windows/Linux/macOS**, x86_64 or aarch64.
