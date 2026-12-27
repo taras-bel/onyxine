@@ -174,21 +174,40 @@ fn timestamp() -> String {
 /// parking forever: a holder that forgot to release (or a deadlock
 /// elsewhere) must produce a diagnosable test failure, not a hung CI job.
 ///
-/// Side effect by design (T7-07): the first acquisition in a process
-/// defaults `ONYXINE_TEST_EXPERT_CACHE_MB` to a small cap when the operator
-/// did not set one — tests exercising the engine almost never need the
-/// multi-GB production cache, and the cap is what keeps even a leaked
-/// overlap from oversubscribing the card. Setting happens once, before any
-/// engine construction inside the guarded section, and the guard itself
-/// serializes the threads that observe it.
+/// Deliberately NO implicit cache-cap side effect here: expert residency
+/// changes which engine code paths execute (batched vs sequential GEMV,
+/// dtype coverage), so an automatic small cap silently alters the very
+/// numerics-critical behavior the tests pin — measured fact, a 2 GiB cap
+/// reproducibly breaks `continuous_batch_matches_sequential` while the
+/// production-size budget passes. The inter-process serialization IS the
+/// oversubscription defense; `ONYXINE_TEST_EXPERT_CACHE_MB` remains an
+/// explicit operator opt-in for running the suite alongside other VRAM
+/// workloads, never a hidden default.
 pub fn acquire_gpu_test_guard() -> GpuTestGuard {
-    if crate::envcfg::var("ONYXINE_TEST_EXPERT_CACHE_MB").is_err() {
-        // Edition-2021 env mutation; safe here because every observer is
-        // serialized behind the same guard this call is acquiring.
-        std::env::set_var("ONYXINE_TEST_EXPERT_CACHE_MB", "2048");
-    }
     let lock_path = lock_file_path();
-    acquire_at(&lock_path, std::time::Duration::from_secs(15 * 60))
+    let guard = acquire_at(&lock_path, std::time::Duration::from_secs(15 * 60));
+    // T7-07 loud preflight: with the lock held the card is ours alone, so
+    // a shortage here means something OUTSIDE the test suite is holding
+    // VRAM — fail now with a diagnosis instead of deep inside the engine
+    // with a dtype/GEMV error that looks like a regression. Floor covers
+    // the dense test model plus slab and overhead (measured ~6.5 GiB for
+    // one qwen2.5-coder-7b-q4_k_m engine); overridable for bigger rigs.
+    // Probe failure (no nvidia-smi — CPU-only CI runners) skips silently
+    // because those machines never execute GPU paths at all.
+    let floor_mb: u64 = crate::envcfg::var("ONYXINE_TEST_MIN_FREE_VRAM_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7168);
+    if let Some(free) = free_vram_mb() {
+        if free < floor_mb {
+            panic!(
+                "insufficient free VRAM at GPU-test section entry: {free} MiB free, floor {floor_mb} MiB \
+                 (override ONYXINE_TEST_MIN_FREE_VRAM_MB) — something outside the test suite holds the card; \
+                 engine allocation failures downstream would masquerade as regressions"
+            );
+        }
+    }
+    guard
 }
 
 /// Bounded acquisition factored out so unit tests exercise the real logic
