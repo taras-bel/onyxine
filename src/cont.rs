@@ -231,6 +231,21 @@ impl ContEngine {
         self.stats.completed += 1;
     }
 
+    /// Terminal event for a request that never reached allocation/admission.
+    /// Queued requests own no KV yet, but their waiter and HTTP inflight
+    /// reservation exist from submit time, so dropping them silently leaks
+    /// exactly the same way as dropping an active sequence.
+    fn finish_queued(&mut self, req: &mut ContRequest, finish: ContFinish) {
+        let pt = req.ids.len();
+        (req.sink)(ContEvent::Done {
+            prompt_tokens: pt,
+            generated: 0,
+            cached_tokens: 0,
+            finish,
+        });
+        self.stats.completed += 1;
+    }
+
     /// Admit one pending request as a prefilling sequence. The prompt is
     /// forwarded in chunks by subsequent steps.
     fn admit(&mut self, req: ContRequest) {
@@ -610,6 +625,16 @@ impl ContEngine {
         for mut a in old {
             self.fail(&mut a, msg.to_string());
         }
+        // vLLM finish_requests rule: removal is terminal for every queue the
+        // scheduler owns, not just the running rows. After a shared-fate step
+        // failure the scheduler itself exits, so queued waiters would never be
+        // admitted; leaving them here would leak their inflight reservation
+        // and hang their channel forever.
+        let shared: std::sync::Arc<str> = std::sync::Arc::from(msg);
+        let queued = std::mem::take(&mut self.pending);
+        for mut req in queued {
+            self.finish_queued(&mut req, ContFinish::Error(shared.clone()));
+        }
     }
 }
 
@@ -675,6 +700,28 @@ mod tests {
         assert_eq!(err.error_message(), Some("boom"));
     }
 
+    type FinishLog = Arc<Mutex<Vec<ContFinish>>>;
+    fn finish_log() -> (impl FnMut(ContEvent) + Send + 'static, FinishLog) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        let sink = move |ev: ContEvent| {
+            if let ContEvent::Done { finish, .. } = ev {
+                log2.lock().unwrap().push(finish);
+            }
+        };
+        (sink, log)
+    }
+
+    /// CPU-only continuous engine over the tiny synthetic MoE fixture. The
+    /// caller owns the TempDir so the mmap'd GGUF path outlives the engine.
+    fn tiny_cont_engine(dir: &tempfile::TempDir, ctx: usize, slots: usize) -> ContEngine {
+        let path = dir.path().join("tiny-moe.gguf");
+        std::fs::write(&path, crate::test_util::tiny_moe_gguf()).unwrap();
+        let model = Arc::new(Model::open(&path).unwrap());
+        let engine = Engine::new_batched(model, ctx, slots, false, 0).unwrap();
+        ContEngine::new(engine)
+    }
+
     type Out = Arc<Mutex<(String, Option<(usize, usize, ContFinish)>)>>;
     fn collect() -> (impl FnMut(ContEvent) + Send + 'static, Out) {
         let out = Arc::new(Mutex::new((String::new(), None)));
@@ -689,6 +736,42 @@ mod tests {
             }
         };
         (sink, out)
+    }
+
+    /// T5-09 regression: a fatal batched step terminates queued requests too.
+    /// Before the fix `fail_all` drained only `active`; a request still in
+    /// `pending` never received Done, so its HTTP inflight reservation and
+    /// client waiter leaked forever.
+    #[test]
+    fn fail_all_drains_active_and_pending_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cont = tiny_cont_engine(&dir, 64, 2);
+        cont.set_prefill_chunk(2);
+        let total_blocks = cont.engine().total_kv_blocks();
+        let params = GenParams { max_tokens: 4, temperature: 0.0, seed: 3, ..Default::default() };
+        let (sink1, log1) = finish_log();
+        let (sink2, log2) = finish_log();
+        cont.submit(ContRequest::new(vec![1, 3, 4, 5, 6], params.clone(), sink1));
+        cont.submit(ContRequest::new(vec![1, 3, 4, 5, 6], params, sink2));
+        assert!(cont.step().unwrap(), "first step should admit and prefill");
+        assert_eq!(cont.active(), 1, "one request admitted");
+        assert_eq!(cont.pending(), 1, "one request still queued");
+        assert_eq!(cont.stats.prefill_tokens, 2, "active request is mid-prefill");
+
+        cont.fail_all("injected fatal");
+
+        assert_eq!(cont.active(), 0);
+        assert_eq!(cont.pending(), 0);
+        assert_eq!(cont.stats.completed, 2, "every request needs exactly one terminal event");
+        for (name, log) in [("active", log1), ("pending", log2)] {
+            let events = log.lock().unwrap();
+            assert_eq!(events.len(), 1, "{name} terminal event count: {events:?}");
+            match &events[0] {
+                ContFinish::Error(msg) => assert!(msg.contains("injected fatal"), "{name} wrong error: {msg}"),
+                other => panic!("{name} finished with {other:?}, not the fatal error"),
+            }
+        }
+        assert_eq!(cont.engine().free_kv_blocks(), total_blocks, "KV blocks leaked");
     }
 
     /// A continuous batch of two requests must produce the same tokens as
