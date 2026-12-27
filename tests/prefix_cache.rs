@@ -197,9 +197,9 @@ fn run_request(
     for e in evs.iter() {
         match e {
             ContEvent::Token(id, _) => toks.push(*id),
-            ContEvent::Done { error, generated: g, .. } => {
+            ContEvent::Done { finish, generated: g, .. } => {
                 done = true;
-                err = error.clone();
+                err = finish.error_message().map(str::to_owned);
                 generated = *g;
             }
         }
