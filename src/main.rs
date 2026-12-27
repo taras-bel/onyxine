@@ -243,8 +243,28 @@ enum Cmd {
         model: PathBuf,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        #[arg(long, default_value_t = 8080)]
+        // T5-02: own default port inside the Opaline scan range 8489..=8509 —
+        // 8080 is llama.cpp's default and collided in practice. Port 0 asks
+        // the OS for a free port; --port-file then carries the actual one.
+        #[arg(long, default_value_t = 8489)]
         port: u16,
+        /// Write the actually-bound port to this file after binding —
+        /// parents use it with --port 0 instead of bind-and-drop races.
+        #[arg(long)]
+        port_file: Option<PathBuf>,
+        /// Bearer key required on /v1/* when set. Mandatory for non-loopback
+        /// binds: the server refuses to start open to the network without it.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Allowed browser cross-origin (repeatable). Default: none — the
+        /// engine answers native clients and same-origin tooling only, so a
+        /// random website open in the user's browser cannot drive-by infer.
+        #[arg(long = "cors-origin")]
+        cors_origins: Vec<String>,
+        /// Request body cap in MiB — large codebase prompts blow past the
+        /// axum 2 MiB default and died as a bare 413 without error shape.
+        #[arg(long = "max-body-mb", default_value_t = 64)]
+        max_body_mb: usize,
         #[arg(long, default_value_t = 1024)]
         ctx: usize,
         #[arg(long)]
@@ -718,6 +738,10 @@ fn main() -> Result<()> {
             model,
             host,
             port,
+            port_file,
+            api_key,
+            cors_origins,
+            max_body_mb,
             ctx,
             kv_int8,
             expert_cache_mb,
@@ -730,6 +754,12 @@ fn main() -> Result<()> {
             util_cap,
         } => {
             init_threads(threads);
+            let sec = ServeSecurity {
+                port_file,
+                api_key,
+                cors_origins,
+                max_body_mb,
+            };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -746,6 +776,7 @@ fn main() -> Result<()> {
                 gpu_share,
                 vram_share,
                 util_cap,
+                sec,
             ))
         }
     }
@@ -3520,6 +3551,195 @@ impl Drop for CancelOnDrop {
     }
 }
 
+// ---- T5-02: network security surface shared by every serve_* ------------
+//
+// The engine is a localhost service, but "localhost" is not a security
+// boundary by itself: any website open in the user's browser could POST to
+// 127.0.0.1 and read the response through a permissive CORS policy (drive-
+// by inference), and DNS rebinding lets a remote page reach the port under
+// a victim-hostname. The shared layer below is the single place these
+// defaults live, so no future serve_* binary forgets them again.
+
+#[derive(Clone, Default)]
+struct ServeSecurity {
+    port_file: Option<PathBuf>,
+    api_key: Option<String>,
+    cors_origins: Vec<String>,
+    max_body_mb: usize,
+}
+
+impl ServeSecurity {
+    /// Loopback enforcement gate: a bind to anything else without an API
+    /// key is a deliberate admin act we refuse to perform silently.
+    fn validate_bind(&self, host: &str) -> Result<()> {
+        let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        if !loopback && self.api_key.is_none() {
+            anyhow::bail!(
+                "binding to {host} without --api-key exposes the engine to the network —                  refusing to start; pass --api-key or bind loopback (TLS belongs behind a reverse proxy)"
+            );
+        }
+        Ok(())
+    }
+
+    fn cors_layer(&self) -> tower_http::cors::CorsLayer {
+        use axum::http::HeaderValue;
+        if self.cors_origins.is_empty() {
+            // No allowed origins at all: browsers send preflight for cross-
+            // origin POSTs and get nothing useful back, while native clients
+            // (no Origin header) are unaffected — CORS only gates browsers.
+            return tower_http::cors::CorsLayer::new();
+        }
+        let origins: Vec<HeaderValue> = self
+            .cors_origins
+            .iter()
+            .filter_map(|o| o.parse().ok())
+            .collect();
+        tower_http::cors::CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+            .allow_headers(tower_http::cors::Any)
+    }
+
+    fn body_limit_bytes(&self) -> usize {
+        // 64 MiB default comes from the CLI surface; zero/empty means the
+        // operator asked for the axum default back by passing nothing sane.
+        self.max_body_mb.max(1) * 1024 * 1024
+    }
+}
+
+/// Assemble the routed app with the shared security posture. Every serve_*
+/// goes through here so a future engine stack cannot forget the gates:
+/// /live//ready//health stay unauthenticated (probes must answer even when
+/// the operator key is misconfigured — they disclose nothing sensitive),
+/// while /v1/* sits behind the optional bearer gate.
+fn secured_app<S>(
+    state: S,
+    host: &str,
+    sec: &ServeSecurity,
+    live: axum::routing::MethodRouter<S>,
+    ready: axum::routing::MethodRouter<S>,
+    models: axum::routing::MethodRouter<S>,
+    chat: axum::routing::MethodRouter<S>,
+    completions: axum::routing::MethodRouter<S>,
+) -> axum::Router
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let health = axum::Router::new()
+        .route("/live", live)
+        .route("/ready", ready.clone())
+        .route("/health", ready)
+        .with_state(state.clone());
+    let mut v1 = axum::Router::new()
+        .route("/v1/models", models)
+        .route("/v1/chat/completions", chat)
+        .route("/v1/completions", completions)
+        .with_state(state);
+    if let Some(key) = &sec.api_key {
+        v1 = v1.layer(axum::middleware::from_fn_with_state(
+            std::sync::Arc::new(key.clone()),
+            api_key_guard,
+        ));
+    }
+    health
+        .merge(v1)
+        .layer(axum::extract::DefaultBodyLimit::max(sec.body_limit_bytes()))
+        .layer(axum::middleware::from_fn_with_state(host.to_string(), host_guard))
+        .layer(sec.cors_layer())
+}
+
+/// DNS-rebinding guard: the Host header must name loopback or the exact
+/// bind address. Browsers cannot forge Host, so any request arriving under
+/// a foreign hostname is a rebinding attack or a misconfiguration — either
+/// way it is not ours to serve. Native CLI clients (curl et al) always send
+/// the host they connected to, so honest use is unaffected.
+async fn host_guard(
+    axum::extract::State(bind_host): axum::extract::State<String>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    let ok = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|h| {
+            // RFC 3986 host parsing: bracketed IPv6 literal keeps its
+            // colons, everything else splits the port at the last colon.
+            // Naive split(':') breaks "[::1]:8489" into "[" — caught by the
+            // t502 test on the exact loopback shape browsers send.
+            let hostpart = if let Some(rest) = h.strip_prefix('[') {
+                rest.split(']')
+                    .next()
+                    .map(|v| format!("[{v}]"))
+                    .unwrap_or_else(|| h.to_string())
+            } else {
+                h.rsplit(':')
+                    .next()
+                    .filter(|_| h.matches(':').count() == 1)
+                    .map(|_| h.split(':').next().unwrap_or(h).to_string())
+                    .unwrap_or_else(|| h.to_string())
+            };
+            matches!(hostpart.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
+                || hostpart == bind_host
+        })
+        .unwrap_or(true); // HTTP/1.0 clients may omit Host; they cannot be rebinders
+    if ok {
+        Ok(next.run(req).await)
+    } else {
+        Err(axum::http::StatusCode::FORBIDDEN)
+    }
+}
+
+/// Bearer-key gate for /v1/* when --api-key is set. Constant-shape failure
+/// in the OpenAI error envelope; the key itself never appears in any log.
+async fn api_key_guard(
+    axum::extract::State(expected): axum::extract::State<std::sync::Arc<String>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    let offered = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "));
+    // Constant-time-ish comparison: lengths differ early in practice, but
+    // the byte loop never short-circuits on content position.
+    let matches = match offered {
+        Some(o) => {
+            let e = expected.as_bytes();
+            let ob = o.as_bytes();
+            let mut diff = e.len() ^ ob.len();
+            for i in 0..e.len().max(ob.len()) {
+                diff |= (e.get(i % e.len().max(1)).copied().unwrap_or(0)
+                    ^ ob.get(i % ob.len().max(1)).copied().unwrap_or(0)) as usize;
+            }
+            diff == 0
+        }
+        None => false,
+    };
+    if matches {
+        Ok(next.run(req).await)
+    } else {
+        Err((
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "error": {"type": "authentication_error", "code": "invalid_api_key",
+                          "message": "missing or invalid bearer key"}
+            })),
+        ))
+    }
+}
+
+/// Write the bound port for a parent process — the --port 0 contract.
+fn write_port_file(sec: &ServeSecurity, port: u16) {
+    if let Some(pf) = &sec.port_file {
+        if let Err(e) = std::fs::write(pf, format!("{port}
+")) {
+            eprintln!("[serve] --port-file {} write failed: {e}", pf.display());
+        }
+    }
+}
+
 async fn serve(
     path: &PathBuf,
     host: &str,
@@ -3533,6 +3753,7 @@ async fn serve(
     gpu_share: f32,
     vram_share: f32,
     util_cap: f32,
+    sec: ServeSecurity,
 ) -> Result<()> {
     use axum::routing::{get, post};
     // qwen4exp is a hybrid GDN/QSA architecture the generic engine cannot
@@ -3540,11 +3761,12 @@ async fn serve(
     // without this dispatch the server used to die during model load, which
     // made the production model unusable from the GUI. The qwen4exp server
     // is serialized single-session — the personal-use shape the GUI drives.
+    sec.validate_bind(host)?;
     if gguf_arch(path).as_deref() == Some("qwen4exp") {
-        return serve_qwen4exp(path, host, port, template).await;
+        return serve_qwen4exp(path, host, port, template, sec).await;
     }
     if gguf_arch(path).as_deref() == Some("mistral5") {
-        return serve_mistral5(path, host, port, template).await;
+        return serve_mistral5(path, host, port, template, sec).await;
     }
     let dev = onyxine::gpu::Device::parse(device)?;
     // One model and one engine with a paged KV pool of `parallel` slots:
@@ -3625,23 +3847,23 @@ async fn serve(
         inflight_reqs: std::sync::atomic::AtomicUsize::new(0),
         inflight_tokens: std::sync::atomic::AtomicUsize::new(0),
     });
-    let app = axum::Router::new()
-        .route("/live", get(live_cont))
-        .route("/ready", get(ready_cont))
-        .route("/health", get(ready_cont))
-        .route("/v1/models", get(models_cont))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/completions", post(completions))
-        // Permissive CORS: the server only ever binds localhost, and the
-        // Tauri webview origin differs from 127.0.0.1 — without this the
-        // GUI's fetch() calls are blocked as cross-origin.
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .with_state(state);
+    let app = secured_app(
+        state,
+        host,
+        &sec,
+        get(live_cont),
+        get(ready_cont),
+        get(models_cont),
+        post(chat_completions),
+        post(completions),
+    );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] onyxine serving on http://{addr} (template {template}, continuous batching, {slots} slots)");
+    let bound = listener.local_addr()?.port();
+    write_port_file(&sec, bound);
+    println!("[+] onyxine serving on http://{host}:{bound} (template {template}, continuous batching, {slots} slots)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -3929,7 +4151,7 @@ type Q4ServerState = std::sync::Arc<Q4Server>;
 /// once at startup; per-job state resets reuse the recurrent-state zeroing
 /// the device layer already exposes. No prefix reuse yet: every job prefills
 /// its full token list — correct first, fast later.
-async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
+async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, sec: ServeSecurity) -> Result<()> {
     use axum::routing::{get, post};
     use onyxine::mistral5::{M5Ctx, M5Weights};
 
@@ -4049,20 +4271,23 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
         model_id: model_id_from_path(path),
         health,
     });
-    let app = axum::Router::new()
-        .route("/live", get(live_q4))
-        .route("/ready", get(ready_q4))
-        .route("/health", get(ready_q4))
-        .route("/v1/models", get(models_q4))
-        .route("/v1/chat/completions", post(q4_chat_completions))
-        .route("/v1/completions", post(q4_completions))
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .with_state(state);
+    let app = secured_app(
+        state,
+        host,
+        &sec,
+        get(live_q4),
+        get(ready_q4),
+        get(models_q4),
+        post(q4_chat_completions),
+        post(q4_completions),
+    );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] onyxine serving mistral5 on http://{addr} (serialized single session, devfull; /live + /ready honest)");
+    let bound = listener.local_addr()?.port();
+    write_port_file(&sec, bound);
+    println!("[+] onyxine serving mistral5 on http://{host}:{bound} (serialized single session, devfull; /live + /ready honest)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -4172,7 +4397,7 @@ fn m5_drive(
     Ok((prefill_n, generated, finish))
 }
 
-async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
+async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, sec: ServeSecurity) -> Result<()> {
     use axum::routing::{get, post};
     use onyxine::qwen4exp::{Q4Exp, Q4State};
 
@@ -4323,22 +4548,23 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
         model_id: model_id_from_path(path),
         health,
     });
-    let app = axum::Router::new()
-        .route("/live", get(live_q4))
-        .route("/ready", get(ready_q4))
-        // Compatibility alias: existing pollers keep working, but the answer
-        // is now the honest readiness evaluation rather than a static "ok".
-        .route("/health", get(ready_q4))
-        .route("/v1/models", get(models_q4))
-        .route("/v1/chat/completions", post(q4_chat_completions))
-        .route("/v1/completions", post(q4_completions))
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .with_state(state);
+    let app = secured_app(
+        state,
+        host,
+        &sec,
+        get(live_q4),
+        get(ready_q4),
+        get(models_q4),
+        post(q4_chat_completions),
+        post(q4_completions),
+    );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] onyxine serving qwen4exp on http://{addr} (serialized single session, prefix reuse; /live + /ready honest)");
+    let bound = listener.local_addr()?.port();
+    write_port_file(&sec, bound);
+    println!("[+] onyxine serving qwen4exp on http://{host}:{bound} (serialized single session, prefix reuse; /live + /ready honest)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -4786,7 +5012,16 @@ async fn q4_run_request(
         };
         Ok::<_, std::convert::Infallible>(event)
     });
-    axum::response::sse::Sse::new(stream).into_response()
+    // T5-02: comment keep-alives every 10 s — a long prefill or a quiet
+    // stretch must not let proxies/clients idle-timeout the connection.
+    // SSE parsers ignore `:` comments by spec.
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(std::time::Duration::from_secs(10))
+                .text("keep-alive"),
+        )
+        .into_response()
 }
 
 async fn q4_chat_completions(
@@ -5385,7 +5620,16 @@ fn stream_completion(
         };
         Ok::<_, std::convert::Infallible>(event)
     });
-    axum::response::sse::Sse::new(stream).into_response()
+    // T5-02: comment keep-alives every 10 s — a long prefill or a quiet
+    // stretch must not let proxies/clients idle-timeout the connection.
+    // SSE parsers ignore `:` comments by spec.
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(std::time::Duration::from_secs(10))
+                .text("keep-alive"),
+        )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -5437,5 +5681,87 @@ mod t501_tests {
 
         h.set_phase(EnginePhase::Failed("driver died".into()));
         assert!(!h.ready_now(&h.phase()), "failed is never ready");
+    }
+}
+
+#[cfg(test)]
+mod t502_tests {
+    use super::*;
+
+    #[test]
+    fn bind_validation_refuses_open_network_without_key() {
+        let sec = ServeSecurity::default();
+        assert!(sec.validate_bind("127.0.0.1").is_ok());
+        assert!(sec.validate_bind("localhost").is_ok());
+        assert!(sec.validate_bind("::1").is_ok());
+        assert!(sec.validate_bind("0.0.0.0").is_err());
+        assert!(sec.validate_bind("192.168.1.5").is_err());
+        let keyed = ServeSecurity {
+            api_key: Some("k".into()),
+            ..Default::default()
+        };
+        assert!(keyed.validate_bind("0.0.0.0").is_ok());
+    }
+
+    #[tokio::test]
+    async fn api_key_guard_accepts_correct_and_rejects_wrong() {
+        use axum::{body::Body, extract::Request, http::StatusCode, response::Response};
+        async fn echo_ok() -> &'static str {
+            "ok"
+        }
+        let key = std::sync::Arc::new("secret-test-key".to_string());
+        let app = axum::Router::new()
+            .route("/v1/x", axum::routing::get(echo_ok))
+            .layer(axum::middleware::from_fn_with_state(key, api_key_guard));
+        let mk = |auth: Option<&str>| {
+            let mut b = Request::builder().uri("/v1/x");
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        // no header -> 401 with the OpenAI-shaped error
+        let rsp = tower::ServiceExt::oneshot(app.clone(), mk(None)).await.unwrap();
+        assert_eq!(rsp.status(), StatusCode::UNAUTHORIZED);
+        // wrong key -> 401
+        let rsp = tower::ServiceExt::oneshot(app.clone(), mk(Some("Bearer wrong"))).await.unwrap();
+        assert_eq!(rsp.status(), StatusCode::UNAUTHORIZED);
+        // exact key -> 200
+        let rsp: Response = tower::ServiceExt::oneshot(app, mk(Some("Bearer secret-test-key")))
+            .await
+            .unwrap();
+        assert_eq!(rsp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn host_guard_blocks_foreign_hostnames() {
+        use axum::{body::Body, extract::Request, http::StatusCode};
+        async fn echo_ok() -> &'static str {
+            "ok"
+        }
+        let app = axum::Router::new()
+            .route("/live", axum::routing::get(echo_ok))
+            .layer(axum::middleware::from_fn_with_state(
+                "127.0.0.1".to_string(),
+                host_guard,
+            ));
+        let mk = |host: Option<&str>| {
+            let mut b = Request::builder().uri("/live");
+            if let Some(h) = host {
+                b = b.header("host", h);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        for (host, want) in [
+            (Some("127.0.0.1:8489"), StatusCode::OK),
+            (Some("localhost:8489"), StatusCode::OK),
+            (Some("[::1]:8489"), StatusCode::OK),
+            (Some("evil.example.com"), StatusCode::FORBIDDEN),
+            // the classic rebinding shape: attacker-controlled name on our port
+            (Some("a245.attacker.io:8489"), StatusCode::FORBIDDEN),
+        ] {
+            let rsp = tower::ServiceExt::oneshot(app.clone(), mk(host)).await.unwrap();
+            assert_eq!(rsp.status(), want, "host {host:?}");
+        }
     }
 }

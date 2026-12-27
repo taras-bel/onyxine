@@ -728,6 +728,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http",
  "ureq",
  "windows-sys 0.59.0",

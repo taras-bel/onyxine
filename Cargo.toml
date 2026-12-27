@@ -46,6 +46,8 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Kernel", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+# ServiceExt::oneshot drives middleware through real routers in tests
+tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 
 # Explicit example targets (autoexamples = false above): research probes

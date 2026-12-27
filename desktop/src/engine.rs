@@ -194,6 +194,14 @@ pub fn load(
                 "chatml" | "qwen4" | "qwen" => "chatml",
                 _ => "plain",
             },
+            // T5-02: the server no longer ships permissive CORS — the Tauri
+            // webview is a cross-origin client and must be named explicitly.
+            // Windows WebView2 uses http://tauri.localhost; the custom
+            // scheme variant covers other platforms' webviews.
+            "--cors-origin",
+            "http://tauri.localhost",
+            "--cors-origin",
+            "tauri://localhost",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
