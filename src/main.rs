@@ -3750,51 +3750,11 @@ fn write_port_file(sec: &ServeSecurity, port: u16) {
     }
 }
 
-async fn serve(
-    path: &PathBuf,
-    host: &str,
-    port: u16,
-    ctx: usize,
-    kv_int8: bool,
-    expert_cache_mb: usize,
-    parallel: usize,
-    template: &str,
-    device: &str,
-    gpu_share: f32,
-    vram_share: f32,
-    util_cap: f32,
-    sec: ServeSecurity,
-) -> Result<()> {
-    use axum::routing::{get, post};
-    // qwen4exp is a hybrid GDN/QSA architecture the generic engine cannot
-    // represent (recurrent layers carry no attn_q/attn_k/attn_v tensors);
-    // without this dispatch the server used to die during model load, which
-    // made the production model unusable from the GUI. The qwen4exp server
-    // is serialized single-session — the personal-use shape the GUI drives.
-    sec.validate_bind(host)?;
-    if gguf_arch(path).as_deref() == Some("qwen4exp") {
-        return serve_qwen4exp(path, host, port, template, sec).await;
-    }
-    if gguf_arch(path).as_deref() == Some("mistral5") {
-        return serve_mistral5(path, host, port, template, sec).await;
-    }
-    let dev = onyxine::gpu::Device::parse(device)?;
-    // One model and one engine with a paged KV pool of `parallel` slots:
-    // requests share the weights and are decoded as one batched forward per
-    // step instead of time-slicing separate engines.
-    let model = std::sync::Arc::new(
-        Model::open_device_shares(path, dev, gpu_share, vram_share).context("loading model")?,
-    );
-    let template = if template == "plain" && model.cfg.arch == "muse-glimmer" {
-        "muse"
-    } else {
-        template
-    };
-    let slots = parallel.max(1);
-    let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
-    println!("[+] device: {}", model.device_description());
+/// Spawn the production continuous-batching scheduler thread. Factored out
+/// of `serve` so socket-level regression tests run the exact same queue and
+/// fatal-error discipline as the real server rather than a look-alike copy.
+fn spawn_cont_scheduler(engine: Engine, health: ServerHealth) -> Result<std::sync::mpsc::Sender<ContRequest>> {
     let (tx, rx) = std::sync::mpsc::channel::<ContRequest>();
-    let health = ServerHealth::new();
     let sched_health = health.clone();
     let sched = std::thread::Builder::new()
         .name("onyxine-scheduler".to_string())
@@ -3807,8 +3767,19 @@ async fn serve(
                         Ok(req) => cont.submit(req),
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            let _ = cont.run_until_idle();
-                            sched_health.set_phase(EnginePhase::Failed("scheduler exited".into()));
+                            // Shutdown must obey the same shared-fate rule as
+                            // a live step: if the drain itself fails, queued
+                            // and active waiters still need exactly one
+                            // terminal event rather than disappearing with
+                            // the scheduler thread.
+                            if let Err(e) = cont.run_until_idle() {
+                                let msg = format!("shutdown drain failed: {e}");
+                                eprintln!("[scheduler] fatal: {msg}");
+                                cont.fail_all(&msg);
+                                sched_health.set_phase(EnginePhase::Failed(msg));
+                            } else {
+                                sched_health.set_phase(EnginePhase::Failed("scheduler exited".into()));
+                            }
                             return;
                         }
                     }
@@ -3866,9 +3837,57 @@ async fn serve(
             }
         })
         .context("spawning scheduler thread")?;
-    // The scheduler owns the engine and exits when the last sender drops;
-    // keep the join handle detached, the process exit cleans it up.
+    // Dropping the JoinHandle detaches the thread intentionally: it owns the
+    // engine and exits when the last request sender disappears.
     drop(sched);
+    Ok(tx)
+}
+
+async fn serve(
+    path: &PathBuf,
+    host: &str,
+    port: u16,
+    ctx: usize,
+    kv_int8: bool,
+    expert_cache_mb: usize,
+    parallel: usize,
+    template: &str,
+    device: &str,
+    gpu_share: f32,
+    vram_share: f32,
+    util_cap: f32,
+    sec: ServeSecurity,
+) -> Result<()> {
+    use axum::routing::{get, post};
+    // qwen4exp is a hybrid GDN/QSA architecture the generic engine cannot
+    // represent (recurrent layers carry no attn_q/attn_k/attn_v tensors);
+    // without this dispatch the server used to die during model load, which
+    // made the production model unusable from the GUI. The qwen4exp server
+    // is serialized single-session — the personal-use shape the GUI drives.
+    sec.validate_bind(host)?;
+    if gguf_arch(path).as_deref() == Some("qwen4exp") {
+        return serve_qwen4exp(path, host, port, template, sec).await;
+    }
+    if gguf_arch(path).as_deref() == Some("mistral5") {
+        return serve_mistral5(path, host, port, template, sec).await;
+    }
+    let dev = onyxine::gpu::Device::parse(device)?;
+    // One model and one engine with a paged KV pool of `parallel` slots:
+    // requests share the weights and are decoded as one batched forward per
+    // step instead of time-slicing separate engines.
+    let model = std::sync::Arc::new(
+        Model::open_device_shares(path, dev, gpu_share, vram_share).context("loading model")?,
+    );
+    let template = if template == "plain" && model.cfg.arch == "muse-glimmer" {
+        "muse"
+    } else {
+        template
+    };
+    let slots = parallel.max(1);
+    let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
+    println!("[+] device: {}", model.device_description());
+    let health = ServerHealth::new();
+    let tx = spawn_cont_scheduler(engine, health.clone())?;
     let state = std::sync::Arc::new(Server {
         model,
         tx,
@@ -6531,6 +6550,177 @@ mod t501_tests {
 #[cfg(test)]
 mod t509_tests {
     use super::*;
+
+    struct ContSocketFixture {
+        addr: std::net::SocketAddr,
+        limiter: std::sync::Arc<InflightLimiter>,
+        server_task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start_cont_socket_fixture() -> ContSocketFixture {
+        use axum::routing::{get, post};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny-moe.gguf");
+        std::fs::write(&path, onyxine::test_util::tiny_moe_gguf()).unwrap();
+        let model = std::sync::Arc::new(Model::open(&path).unwrap());
+        let engine = Engine::new_batched(model.clone(), 256, 2, false, 0).unwrap();
+        let health = ServerHealth::new();
+        let tx = spawn_cont_scheduler(engine, health.clone()).unwrap();
+        let limiter = std::sync::Arc::new(InflightLimiter {
+            reqs: std::sync::atomic::AtomicUsize::new(0),
+            tokens: std::sync::atomic::AtomicUsize::new(0),
+            max_reqs: 64,
+            max_tokens: 65_536,
+        });
+        let state: ServerState = std::sync::Arc::new(Server {
+            model,
+            tx,
+            health,
+            template: "plain".to_string(),
+            model_id: "tiny-moe".to_string(),
+            util_cap: 1.0,
+            ctx: 256,
+            limiter: limiter.clone(),
+        });
+        let app = secured_app(
+            state,
+            "127.0.0.1",
+            &ServeSecurity::default(),
+            get(live_cont),
+            get(ready_cont),
+            get(models_cont),
+            post(chat_completions),
+            post(completions),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        ContSocketFixture { addr, limiter, server_task, _dir: dir }
+    }
+
+    fn tiny_completion_body(prompt_len: usize, stream: bool) -> String {
+        let prompt = "a".repeat(prompt_len);
+        serde_json::json!({
+            "prompt": prompt,
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "stream": stream,
+            "stream_options": {"include_usage": true}
+        })
+        .to_string()
+    }
+
+    async fn connect_post(addr: std::net::SocketAddr, body: &str) -> tokio::net::TcpStream {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr.port(),
+            body.len(),
+            body
+        );
+        // tokio's io-util feature is deliberately not in the dependency set;
+        // TcpStream's readiness/try_write pair is sufficient for this small
+        // blocking-shaped test write and keeps the fixture dependency-neutral.
+        let mut off = 0usize;
+        while off < req.len() {
+            stream.writable().await.unwrap();
+            match stream.try_write(&req.as_bytes()[off..]) {
+                Ok(n) => off += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("test socket write failed: {e}"),
+            }
+        }
+        stream
+    }
+
+    async fn read_headers(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let fut = async {
+            loop {
+                stream.readable().await.unwrap();
+                let n = match stream.try_read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("test socket read failed: {e}"),
+                };
+                assert!(n > 0, "connection closed before response headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    return String::from_utf8_lossy(&buf).to_string();
+                }
+                assert!(buf.len() < 16 * 1024, "unbounded header growth in test");
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), fut)
+            .await
+            .expect("timed out waiting for response headers")
+    }
+
+    async fn wait_inflight_zero(limiter: &InflightLimiter) {
+        // Bounded quiescence loop: the assertion is the terminal state, not a
+        // wall-clock cancellation deadline. Sleeping one ms simply avoids
+        // spinning the test runtime while the independent scheduler thread
+        // observes the closed response channels and retires its rows.
+        for _ in 0..5_000 {
+            let r = limiter.reqs.load(std::sync::atomic::Ordering::Relaxed);
+            let t = limiter.tokens.load(std::sync::atomic::Ordering::Relaxed);
+            if r == 0 && t == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!(
+            "inflight did not drain: reqs={} tokens={}",
+            limiter.reqs.load(std::sync::atomic::Ordering::Relaxed),
+            limiter.tokens.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socket_abort_storm_releases_cont_inflight() {
+        let fx = start_cont_socket_fixture().await;
+        let body = tiny_completion_body(192, true);
+
+        // A: abort immediately after the request bytes, before reading even
+        // the response headers. Whether the row is still queued or already in
+        // its first prefill chunk, its reservation must be terminal exactly
+        // once rather than become a scheduler orphan.
+        let pre = connect_post(fx.addr, &body).await;
+        drop(pre);
+        wait_inflight_zero(&fx.limiter).await;
+
+        // B: abort after HTTP/SSE headers are visible but before waiting for
+        // token events. This is the silent-prefill close-watcher path.
+        let mut post_headers = connect_post(fx.addr, &body).await;
+        let headers = read_headers(&mut post_headers).await;
+        assert!(headers.starts_with("HTTP/1.1 200"), "unexpected SSE headers: {headers}");
+        drop(post_headers);
+        wait_inflight_zero(&fx.limiter).await;
+
+        // C: connect-abort storm at the admission limit. Aborted sockets must
+        // neither leak inflight budget nor wedge the scheduler for later work.
+        let mut conns = Vec::new();
+        for _ in 0..64 {
+            conns.push(connect_post(fx.addr, &body).await);
+        }
+        drop(conns);
+        wait_inflight_zero(&fx.limiter).await;
+
+        // The server is still responsive after the storm: one ordinary
+        // non-stream completion gets a real HTTP response, then also drains.
+        let small = tiny_completion_body(4, false);
+        let mut check = connect_post(fx.addr, &small).await;
+        let headers = read_headers(&mut check).await;
+        assert!(headers.starts_with("HTTP/1.1 200"), "post-storm response: {headers}");
+        drop(check);
+        wait_inflight_zero(&fx.limiter).await;
+
+        fx.server_task.abort();
+    }
 
     #[tokio::test]
     async fn close_watcher_marks_cancel_without_waiting_for_engine_event() {
