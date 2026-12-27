@@ -6171,7 +6171,22 @@ fn stream_completion(
         let mut pending: Vec<u8> = Vec::new();
         let mut pending_reasoning: Vec<u8> = Vec::new();
         loop {
-            match ev_rx.recv().await {
+            // Watch the response-body channel itself, not only failed token
+            // writes. During a silent chunked prefill there are no token
+            // events to send, so without `tx.closed()` a disconnected SSE
+            // client was discovered only after the whole prefill completed.
+            // Once axum/hyper drops the body receiver this branch flips the
+            // engine cancellation flag; the scheduler then stops within one
+            // prefill chunk or drops the still-queued request before
+            // admission (T5-09).
+            let next_ev = tokio::select! {
+                ev = ev_rx.recv() => ev,
+                _ = tx.closed() => {
+                    cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+            };
+            match next_ev {
                 Some(ContEvent::Token(tokid, bytes)) => {
                     if let Some(f) = muse_filter.as_mut() {
                         let tagged = f.push_tagged(tokid, &bytes);

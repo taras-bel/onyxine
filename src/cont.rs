@@ -600,9 +600,19 @@ impl ContEngine {
     pub fn step(&mut self) -> Result<bool> {
         let mut worked = false;
         if self.active.len() < self.engine.slots {
-            if let Some(req) = self.pending.pop_front() {
+            // Cancelled queued rows are removed BEFORE admission. Admission
+            // is not free: it rewrites prefix-cache refcounts and puts the row
+            // into the scheduler's active ownership, so using it as the place
+            // to discover cancellation violates the vLLM rule that a request
+            // is removed from every queue before allocation.
+            while let Some(mut req) = self.pending.pop_front() {
                 worked = true;
+                if Self::cancelled(&req.params) {
+                    self.finish_queued(&mut req, ContFinish::Cancelled);
+                    continue;
+                }
                 self.admit(req);
+                break;
             }
         }
         if !self.active.is_empty() {
@@ -772,6 +782,68 @@ mod tests {
             }
         }
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks, "KV blocks leaked");
+    }
+
+    /// Cancelled work queued behind other requests must be removed before
+    /// admission — admission itself mutates prefix-cache refcounts and costs
+    /// scheduler work even when no forward row is ever built.
+    #[test]
+    fn cancelled_queued_request_is_dropped_before_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cont = tiny_cont_engine(&dir, 64, 1);
+        let total_blocks = cont.engine().total_kv_blocks();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let params = GenParams {
+            max_tokens: 4,
+            temperature: 0.0,
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        let (sink, log) = finish_log();
+        cont.submit(ContRequest::new(vec![1, 3, 4, 5, 6], params, sink));
+
+        assert!(cont.step().unwrap(), "dropping a cancelled queued request is scheduler work");
+
+        assert_eq!(cont.active(), 0);
+        assert_eq!(cont.pending(), 0);
+        assert_eq!(cont.stats.prompts, 0, "cancelled queued request must never be admitted");
+        assert_eq!(cont.stats.prefill_tokens, 0);
+        assert_eq!(cont.stats.completed, 1);
+        assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
+        let events = log.lock().unwrap();
+        assert_eq!(events.as_slice(), &[ContFinish::Cancelled]);
+    }
+
+    /// The prefill loop must re-check cancellation between chunks. The tiny
+    /// fixture makes this exact: after one two-token chunk the flag flips,
+    /// and the next scheduling quantum must terminate the row rather than
+    /// forwarding even one more prompt token.
+    #[test]
+    fn cancel_between_prefill_chunks_stops_before_next_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cont = tiny_cont_engine(&dir, 64, 1);
+        cont.set_prefill_chunk(2);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let params = GenParams {
+            max_tokens: 4,
+            temperature: 0.0,
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let (sink, log) = finish_log();
+        cont.submit(ContRequest::new(vec![1, 3, 4, 5, 6], params, sink));
+        assert!(cont.step().unwrap());
+        assert_eq!(cont.stats.prefill_tokens, 2);
+        assert_eq!(cont.active(), 1);
+
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(cont.step().unwrap(), "the cancellation pass is work even without a forward");
+
+        assert_eq!(cont.stats.prefill_tokens, 2, "a second prefill chunk ran after cancellation");
+        assert_eq!(cont.active(), 0);
+        assert_eq!(cont.pending(), 0);
+        let events = log.lock().unwrap();
+        assert_eq!(events.as_slice(), &[ContFinish::Cancelled]);
     }
 
     /// A continuous batch of two requests must produce the same tokens as
