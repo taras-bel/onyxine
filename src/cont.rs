@@ -809,6 +809,40 @@ mod tests {
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks, "KV blocks leaked");
     }
 
+    /// Scheduler-shaped failure injection: step K itself returns Err (here
+    /// the second prefill chunk embeds a token outside the tiny vocab), and
+    /// the same fail_all path used by the server wakes both the active row
+    /// and the still-queued waiter exactly once.
+    #[test]
+    fn step_error_then_fail_all_wakes_active_and_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cont = tiny_cont_engine(&dir, 64, 1);
+        cont.set_prefill_chunk(2);
+        let params = GenParams { max_tokens: 4, temperature: 0.0, seed: 3, ..Default::default() };
+        let (sink1, log1) = finish_log();
+        let (sink2, log2) = finish_log();
+        cont.submit(ContRequest::new(vec![1, 3, 999, 5, 6], params.clone(), sink1));
+        cont.submit(ContRequest::new(vec![1, 3, 4, 5, 6], params, sink2));
+        assert!(cont.step().unwrap(), "first valid chunk forwards");
+        assert_eq!(cont.stats.prefill_tokens, 2);
+
+        let err = match cont.step() {
+            Ok(_) => panic!("invalid embedding token must fail the batched step"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("out of range"), "unexpected injected error: {err}");
+        cont.fail_all(&format!("{err}"));
+
+        assert_eq!(cont.active(), 0);
+        assert_eq!(cont.pending(), 0);
+        for (name, log) in [("active", log1), ("pending", log2)] {
+            let events = log.lock().unwrap();
+            assert_eq!(events.len(), 1, "{name} terminal count");
+            assert!(matches!(&events[0], ContFinish::Error(msg) if msg.contains("out of range")),
+                "{name} wrong terminal events: {events:?}");
+        }
+    }
+
     /// Cancelled work queued behind other requests must be removed before
     /// admission — admission itself mutates prefix-cache refcounts and costs
     /// scheduler work even when no forward row is ever built.
