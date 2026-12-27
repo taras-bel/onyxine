@@ -5096,7 +5096,10 @@ async fn q4_chat_completions(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     let segments = render_segments(&body, &state.template);
-    let params = params_from(&body, 0.0);
+    let params = match params_from_validated(&body, 0.0) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -5111,7 +5114,10 @@ async fn q4_completions(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     let segments = render_segments(&body, &state.template);
-    let params = params_from(&body, 0.0);
+    let params = match params_from_validated(&body, 0.0) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -5127,7 +5133,10 @@ async fn chat_completions(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let segments = render_segments(&body, &state.template);
-    let params = params_from(&body, state.util_cap);
+    let params = match params_from_validated(&body, state.util_cap) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -5136,7 +5145,7 @@ async fn chat_completions(
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
         return stream_completion(state, segments, params, model_id, true);
     }
-    let ids = match prepare_ids(&state, &segments) {
+    let ids = match prepare_ids(&state, &segments, params.max_tokens) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -5164,7 +5173,10 @@ async fn completions(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let segments = render_segments(&body, &state.template);
-    let params = params_from(&body, state.util_cap);
+    let params = match params_from_validated(&body, state.util_cap) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -5173,7 +5185,7 @@ async fn completions(
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
         return stream_completion(state, segments, params, model_id, false);
     }
-    let ids = match prepare_ids(&state, &segments) {
+    let ids = match prepare_ids(&state, &segments, params.max_tokens) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -5326,6 +5338,7 @@ fn release_request(state: &Server, prompt_tokens: usize) {
 fn prepare_ids(
     state: &Server,
     segments: &[(String, bool)],
+    max_tokens: usize,
 ) -> Result<Vec<u32>, axum::response::Response> {
     use axum::response::IntoResponse;
     let ids = match tokenize_segments(state, segments) {
@@ -5333,9 +5346,29 @@ fn prepare_ids(
         Err(e) => return Err(error_json(&format!("generation failed: {e}")).into_response()),
     };
     if ids.len() > state.ctx {
-        let msg = format!("prompt is {} tokens, context is {}", ids.len(), state.ctx);
+        // T5-04: the wording is a machine contract, not prose — Opaline's
+        // is_context_overflow substring-matches "context length" to trigger
+        // compaction, and the previous "context is" phrasing matched nothing,
+        // so overflow requests were retried unchanged forever. The code
+        // field is the structured half of the same signal.
+        let msg = format!("prompt is {} tokens, context length is {}", ids.len(), state.ctx);
         return Err((axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
-            "error": {"message": msg, "type": "invalid_request_error"}
+            "error": {"message": msg, "type": "invalid_request_error", "code": "context_length_exceeded"}
+        }))).into_response());
+    }
+    // OpenAI-exact sum rule (T5-04): prompt fitting alone is not enough —
+    // the server must know up front whether the requested completion can
+    // exist at all, rather than silently truncating generation at the wall.
+    if ids.len() + max_tokens > state.ctx {
+        let msg = format!(
+            "prompt is {} tokens plus max_tokens {} exceeds context length {} — reduce max_tokens to {} or less",
+            ids.len(),
+            max_tokens,
+            state.ctx,
+            state.ctx.saturating_sub(ids.len())
+        );
+        return Err((axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
+            "error": {"message": msg, "type": "invalid_request_error", "code": "context_length_exceeded"}
         }))).into_response());
     }
     if let Some(resp) = admit_request(state, ids.len()) {
@@ -5349,6 +5382,77 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// T5-04: request validation with the exact field name in the message, in
+// the prepare_ids gold shape. Clients — Opaline especially — branch on
+// type/code, so validation failures must be machine-readable, not prose.
+fn validation_400(field: &str, msg: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        axum::Json(serde_json::json!({
+            "error": {
+                "message": format!("{field}: {msg}"),
+                "type": "invalid_request_error",
+                "code": field
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Validating wrapper around params_from. Rules (T5-04):
+/// - max_completion_tokens wins over max_tokens when both are present —
+///   that is what OpenAI o-series clients send, and silently ignoring it
+///   truncates their answers at the wrong length;
+/// - temperature >= 0 (0 IS valid and means the deterministic greedy path,
+///   which never consults the seed — argmax before any RNG);
+/// - top_p in (0, 1], top_k nonnegative, repeat_penalty strictly positive;
+/// - max_tokens bounded by what the context can still hold is enforced
+///   per-request at the context check, not here — this layer validates only
+///   shape, not fit.
+fn params_from_validated(
+    body: &serde_json::Value,
+    util_cap: f32,
+) -> Result<onyxine::sample::GenParams, axum::response::Response> {
+    let num = |k: &str| body.get(k).and_then(|v| v.as_f64());
+    if let Some(t) = num("temperature") {
+        if !(t >= 0.0) || !t.is_finite() {
+            return Err(validation_400("temperature", "must be a finite number >= 0"));
+        }
+    }
+    if let Some(tp) = num("top_p") {
+        if !(tp > 0.0 && tp <= 1.0) {
+            return Err(validation_400("top_p", "must be in (0, 1]"));
+        }
+    }
+    if let Some(tk) = body.get("top_k") {
+        match tk.as_i64() {
+            Some(v) if v >= 0 => {}
+            _ => return Err(validation_400("top_k", "must be an integer >= 0")),
+        }
+    }
+    if let Some(rp) = num("repeat_penalty") {
+        if !(rp > 0.0) || !rp.is_finite() {
+            return Err(validation_400("repeat_penalty", "must be a finite number > 0"));
+        }
+    }
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if let Some(v) = body.get(key) {
+            match v.as_i64() {
+                Some(n) if n >= 0 => {}
+                _ => return Err(validation_400(key, "must be an integer >= 0")),
+            }
+        }
+    }
+    let mut p = params_from(body, util_cap);
+    // Precedence: the o-series field wins when both are present. serde_json
+    // as_u64 already dropped negatives here — validation above rejected them.
+    if let Some(mct) = body.get("max_completion_tokens").and_then(|v| v.as_u64()) {
+        p.max_tokens = mct as usize;
+    }
+    Ok(p)
 }
 
 fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
@@ -5610,7 +5714,7 @@ fn stream_completion(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
-    let ids = match prepare_ids(&state, &segments) {
+    let ids = match prepare_ids(&state, &segments, params.max_tokens) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -5929,5 +6033,92 @@ mod t503_tests {
         drop(_p3);
         assert_eq!(lim.reqs.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(lim.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod t504_tests {
+    use super::*;
+
+    fn body(kv: &[(&str, serde_json::Value)]) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        for (k, v) in kv {
+            m.insert(k.to_string(), v.clone());
+        }
+        serde_json::Value::Object(m)
+    }
+
+    #[test]
+    fn validation_rejects_bad_shapes_with_field_names() {
+        // negative temperature
+        let b = body(&[("temperature", serde_json::json!(-0.5))]);
+        assert!(params_from_validated(&b, 1.0).is_err());
+        // temperature 0 is LEGAL — the deterministic greedy path
+        let b = body(&[("temperature", serde_json::json!(0.0))]);
+        assert!(params_from_validated(&b, 1.0).is_ok());
+        // top_p outside (0,1]
+        for v in [0.0, 1.5, -1.0] {
+            let b = body(&[("top_p", serde_json::json!(v))]);
+            assert!(params_from_validated(&b, 1.0).is_err(), "top_p {v}");
+        }
+        let b = body(&[("top_p", serde_json::json!(1.0))]);
+        assert!(params_from_validated(&b, 1.0).is_ok());
+        // repeat_penalty must be strictly positive
+        let b = body(&[("repeat_penalty", serde_json::json!(0.0))]);
+        assert!(params_from_validated(&b, 1.0).is_err());
+        // negative max_tokens rejected, zero accepted
+        let b = body(&[("max_tokens", serde_json::json!(-4))]);
+        assert!(params_from_validated(&b, 1.0).is_err());
+        let b = body(&[("max_tokens", serde_json::json!(0))]);
+        assert!(params_from_validated(&b, 1.0).is_ok());
+    }
+
+    #[test]
+    fn max_completion_tokens_wins_over_max_tokens() {
+        let b = body(&[
+            ("max_tokens", serde_json::json!(100)),
+            ("max_completion_tokens", serde_json::json!(20)),
+        ]);
+        let p = params_from_validated(&b, 1.0).unwrap();
+        assert_eq!(p.max_tokens, 20, "o-series field must win");
+        // alone, max_tokens still applies
+        let b = body(&[("max_tokens", serde_json::json!(100))]);
+        let p = params_from_validated(&b, 1.0).unwrap();
+        assert_eq!(p.max_tokens, 100);
+    }
+
+    #[test]
+    fn overflow_message_matches_opaline_compaction_signatures() {
+        // Cross-repo contract: Opaline's is_context_overflow (agent.rs)
+        // substring-matches lowercase error text. The engine's overflow
+        // message must contain at least one signature or the compaction
+        // trigger never fires and clients retry unshrinkable requests.
+        let opaline_signatures = [
+            "context length",
+            "context_length",
+            "maximum context",
+            "context window",
+            "prompt is too long",
+            "input token count",
+            "too many input tokens",
+            "payload too large",
+            "request too large",
+            "context size",
+            "context_size",
+        ];
+        let msg = format!("prompt is {} tokens, context length is {}", 700, 512).to_lowercase();
+        assert!(
+            opaline_signatures.iter().any(|s| msg.contains(s)),
+            "overflow wording invisible to Opaline compaction: {msg}"
+        );
+        let sum_msg = format!(
+            "prompt is {} tokens plus max_tokens {} exceeds context length {} — reduce max_tokens to {} or less",
+            500, 100, 512, 12
+        )
+        .to_lowercase();
+        assert!(
+            opaline_signatures.iter().any(|s| sum_msg.contains(s)),
+            "sum-rule wording invisible to Opaline compaction: {sum_msg}"
+        );
     }
 }
