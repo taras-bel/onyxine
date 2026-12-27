@@ -5135,8 +5135,12 @@ async fn q4_run_request(
 
 async fn q4_chat_completions(
     axum::extract::State(state): axum::extract::State<Q4ServerState>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let segments = render_segments(&body, &state.template);
     let params = match params_from_validated(&body, 0.0) {
         Ok(p) => p,
@@ -5158,8 +5162,12 @@ async fn q4_chat_completions(
 
 async fn q4_completions(
     axum::extract::State(state): axum::extract::State<Q4ServerState>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let segments = render_segments(&body, &state.template);
     let params = match params_from_validated(&body, 0.0) {
         Ok(p) => p,
@@ -5181,9 +5189,13 @@ async fn q4_completions(
 
 async fn chat_completions(
     axum::extract::State(state): axum::extract::State<ServerState>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let segments = render_segments(&body, &state.template);
     let params = match params_from_validated(&body, state.util_cap) {
         Ok(p) => p,
@@ -5226,9 +5238,13 @@ async fn chat_completions(
 
 async fn completions(
     axum::extract::State(state): axum::extract::State<ServerState>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let segments = render_segments(&body, &state.template);
     let params = match params_from_validated(&body, state.util_cap) {
         Ok(p) => p,
@@ -5284,6 +5300,32 @@ fn openai_error(
         })),
     )
         .into_response()
+}
+
+/// T5-05: axum's stock Json rejection answers malformed bodies in plain
+/// text, which OpenAI-shaped clients cannot parse. Handlers take the raw
+/// request and parse through here so every body failure — broken JSON,
+/// wrong content type, body-limit exceedance — comes back in the same
+/// shaped envelope as every other validation error, with 413 preserved
+/// for the limit case rather than misreported as malformed input.
+async fn openai_body(req: axum::extract::Request) -> Result<serde_json::Value, axum::response::Response> {
+    use axum::extract::FromRequest;
+    use axum::response::IntoResponse;
+    // The router's DefaultBodyLimit travels in request extensions, so the
+    // configured --max-body-mb governs this extraction unchanged.
+    match axum::Json::<serde_json::Value>::from_request(req, &()).await {
+        Ok(v) => Ok(v.0),
+        Err(e) => {
+            let detail = format!("request body: {e}");
+            let status = e.into_response().status();
+            let (code, msg) = if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                ("payload_too_large", "request body too large — raise --max-body-mb or shrink the prompt".to_string())
+            } else {
+                ("invalid_json", detail)
+            };
+            Err(openai_error(status, "invalid_request_error", code, &msg))
+        }
+    }
 }
 
 /// Engine-side failure mid-generation: correct shape, 500.
