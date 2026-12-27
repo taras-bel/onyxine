@@ -88,6 +88,44 @@ pub struct Config {
     pub final_logit_softcapping: f32,
 }
 
+/// T1-09: single source of truth for the trunk layer count of GGUF files
+/// that embed MTP (multi-token-prediction) draft blocks. `block_count` in
+/// such files counts trunk layers PLUS `nextn_predict_layers` draft blocks —
+/// e.g. unsloth Qwen4-35B-A3B UD-IQ4_XS ships block_count=41 with
+/// nextn_predict_layers=1, where blk.40 is the MTP draft, NOT a trunk layer.
+/// Feeding 41 into the trunk loader mislabels the draft block as a GDN
+/// recurrent layer and poisons the expert cache layout.
+///
+/// Rules: trunk = block_count - nextn; nextn > block_count or trunk == 0 is
+/// a hard error (corrupt or draft-only metadata), never a silent clamp.
+/// Callers supporting at most one draft block validate nextn <= 1 themselves
+/// and use `Some(trunk)` as the MTP layer index when nextn == 1.
+pub fn trunk_block_count(block_count: u64, nextn_predict_layers: u64) -> Result<usize> {
+    if nextn_predict_layers > block_count {
+        anyhow::bail!(
+            "nextn_predict_layers ({nextn_predict_layers}) exceeds block_count ({block_count}) — corrupt metadata"
+        );
+    }
+    let trunk = block_count - nextn_predict_layers;
+    if trunk == 0 {
+        anyhow::bail!(
+            "block_count {block_count} is entirely nextn draft layers — no trunk to run"
+        );
+    }
+    Ok(trunk as usize)
+}
+
+/// T1-09: detect a draft-only GGUF handed in as the main model. Such files
+/// (e.g. MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf) carry nextn metadata and tensors
+/// for the draft block only — no blk.0.* trunk tensors at all. Cheap check
+/// over the tensor table, before any weight loading starts.
+pub fn looks_like_draft_only(tensors: &[crate::gguf::TensorInfo], nextn_predict_layers: u64) -> bool {
+    if nextn_predict_layers == 0 {
+        return false;
+    }
+    !tensors.iter().any(|t| t.name.starts_with("blk.0."))
+}
+
 impl Config {
     fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g
@@ -95,7 +133,10 @@ impl Config {
             .unwrap_or("llama")
             .to_string();
         let get = |k: &str| -> Option<u64> { g.get_u64(&format!("{arch}.{k}")) };
-        let n_layer = get("block_count").context("missing block_count")? as usize;
+        // T1-09: subtract embedded MTP draft blocks — see trunk_block_count.
+        let raw_layers = get("block_count").context("missing block_count")?;
+        let nextn = get("nextn_predict_layers").unwrap_or(0);
+        let n_layer = trunk_block_count(raw_layers, nextn)?;
         let n_embd = get("embedding_length").context("missing embedding_length")? as usize;
         let n_head = get("attention.head_count").context("missing attention.head_count")? as usize;
         let n_head_kv = get("attention.head_count_kv").unwrap_or(n_head as u64) as usize;

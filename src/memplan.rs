@@ -27,6 +27,9 @@ pub struct ModelInventory {
     pub n_expert_used: usize,
     pub expert_ff: usize,
     pub vocab: usize,
+    /// T1-09: embedded MTP draft blocks excluded from `layers` (trunk count).
+    /// Their experts are not part of the trunk MoE cache.
+    pub nextn_layers: usize,
     /// Raw packed bytes of every tensor (weights exactly as stored).
     pub raw_total_bytes: u64,
     /// Sum of element counts with 2 bytes each: the f16 replica footprint
@@ -147,10 +150,14 @@ pub fn inventory_from_model(model: &Model) -> Result<ModelInventory> {
 }
 
 pub fn inventory_from_gguf(gguf: &Gguf, cfg: &crate::model::Config) -> Result<ModelInventory> {
+    let nextn = gguf
+        .get_u64(&format!("{}.nextn_predict_layers", cfg.arch))
+        .unwrap_or(0) as usize;
     let mut inv = ModelInventory {
         arch: cfg.arch.clone(),
         file_bytes: gguf.file_size() as u64,
         layers: cfg.n_layer,
+        nextn_layers: nextn,
         n_embd: cfg.n_embd,
         n_head: cfg.n_head,
         n_head_kv: cfg.n_head_kv,
@@ -406,6 +413,10 @@ pub fn render_text(p: &MemoryPlan) -> String {
     if inv.n_expert > 0 {
         let _ = writeln!(s, "moe        : {} experts, top-{}, expert_ff {}",
             inv.n_expert, inv.n_expert_used, inv.expert_ff);
+    }
+    if inv.nextn_layers > 0 {
+        let _ = writeln!(s, "layers     : {} trunk + {} MTP draft (blk.{} not part of trunk MoE cache)",
+            inv.layers, inv.nextn_layers, inv.layers);
     }
     let _ = writeln!(s, "file       : {} ({} bytes), tensors {}",
         mib(inv.file_bytes), inv.file_bytes, inv.tensor_count);

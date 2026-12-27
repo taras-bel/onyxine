@@ -131,7 +131,12 @@ pub fn compile(head: &dyn HeadMeta) -> Recipe {
         .unwrap_or("llama")
         .to_string();
     let get = |k: &str| -> Option<u64> { head.get_u64(&format!("{arch}.{k}")) };
-    let n_layer = get("block_count").unwrap_or(0) as usize;
+    // T1-09: block_count counts embedded MTP draft blocks — geometry checks
+    // must iterate the trunk only, or the draft layer fails trunk tensor
+    // shape validation (or worse, passes with wrong weights).
+    let raw_layers = get("block_count").unwrap_or(0);
+    let nextn = get("nextn_predict_layers").unwrap_or(0);
+    let n_layer = crate::model::trunk_block_count(raw_layers, nextn).unwrap_or(raw_layers as usize);
     let n_embd = get("embedding_length").unwrap_or(0) as usize;
     let n_head = get("attention.head_count").unwrap_or(0) as usize;
     let n_head_kv = get("attention.head_count_kv").unwrap_or(n_head as u64) as usize;

@@ -62,6 +62,11 @@ pub struct Q4Config {
     pub ple_eos: u32,
     pub ple_img: u32,
     pub ple_conv_kern: usize,
+    /// T1-09: index of the embedded MTP draft block when the GGUF carries
+    /// one (`nextn_predict_layers = 1` → `Some(block_count - 1)`). The trunk
+    /// never iterates over it — `n_layer` counts trunk layers only — T2-10
+    /// uses this to locate the draft weights.
+    pub mtp_layer_idx: Option<usize>,
 }
 
 impl Q4Config {
@@ -83,8 +88,27 @@ impl Q4Config {
                 })
                 .unwrap_or_default()
         };
-        let n_layer = need("qwen4exp.block_count")? as usize;
+        // T1-09: block_count includes embedded MTP draft blocks. UD-IQ4_XS
+        // ships block_count=41 + nextn_predict_layers=1 where blk.40 is the
+        // draft — without the subtraction the fallback below mislabels it as
+        // a recurrent GDN layer ((40+1)%4 != 0 → true) and the expert cache
+        // absorbs a phantom layer.
+        let raw_block_count = need("qwen4exp.block_count")?;
+        let nextn = g.get_u64("qwen4exp.nextn_predict_layers").unwrap_or(0);
+        if nextn > 1 {
+            anyhow::bail!("qwen4exp: unsupported nextn_predict_layers {nextn} (at most 1 draft block)");
+        }
+        if crate::model::looks_like_draft_only(&g.tensors, nextn) {
+            anyhow::bail!(
+                "this GGUF contains only the MTP draft block (no trunk blk.0 tensors) —                  pass it via --mtp-model, not --model"
+            );
+        }
+        let n_layer = crate::model::trunk_block_count(raw_block_count, nextn)?;
+        let mtp_layer_idx = if nextn == 1 { Some(n_layer) } else { None };
         let recurrent_raw = arr_u64("qwen4exp.attention.recurrent_layers");
+        // recurrent_layers in MTP-carrying files describes the trunk only
+        // (len 40 in UD-IQ4_XS) — after the subtraction the exact-length
+        // match engages and the fallback is not needed at all.
         let recurrent: Vec<bool> = if recurrent_raw.len() == n_layer {
             recurrent_raw.iter().map(|&v| v != 0).collect()
         } else {
@@ -133,6 +157,7 @@ impl Q4Config {
             ple_eos: g.get_u64("qwen4exp.ple.eos_token_id").unwrap_or(0) as u32,
             ple_img: g.get_u64("qwen4exp.ple.image_token_id").unwrap_or(0) as u32,
             ple_conv_kern: g.get_u64("qwen4exp.ple.conv_kernel").unwrap_or(0) as usize,
+            mtp_layer_idx,
         })
     }
 }
@@ -13622,6 +13647,197 @@ impl Q4Session {
 mod tests {
     use super::*;
 
+    // ---- T1-09: synthetic GGUF builder -----------------------------------
+    // Minimal but wire-valid GGUF v3 files: real header, metadata KV pairs
+    // and a tensor table whose payloads physically fit in the file, written
+    // to a temp dir and opened through the production Gguf::open path.
+
+    fn gguf_str(s: &str) -> Vec<u8> {
+        let mut v = (s.len() as u64).to_le_bytes().to_vec();
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
+    enum Mv {
+        U32(u32),
+        U64(u64),
+        Str(String),
+        ArrU64(Vec<u64>),
+    }
+
+    fn write_test_gguf(
+        path: &std::path::Path,
+        meta: Vec<(&str, Mv)>,
+        tensor_names: &[String],
+    ) {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes()); // version
+        out.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (key, value) in &meta {
+            out.extend_from_slice(&gguf_str(key));
+            match value {
+                Mv::U32(x) => {
+                    out.extend_from_slice(&4u32.to_le_bytes());
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+                Mv::U64(x) => {
+                    out.extend_from_slice(&10u32.to_le_bytes());
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+                Mv::Str(s) => {
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    out.extend_from_slice(&gguf_str(s));
+                }
+                Mv::ArrU64(xs) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&10u32.to_le_bytes()); // inner type u64
+                    out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                    for x in xs {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+        }
+        // Tensors: 1-element f32 each, offsets aligned to 32 within data region.
+        let mut offset = 0u64;
+        for name in tensor_names {
+            out.extend_from_slice(&gguf_str(name));
+            out.extend_from_slice(&1u32.to_le_bytes()); // n_dims
+            out.extend_from_slice(&1u64.to_le_bytes()); // dims[0]
+            out.extend_from_slice(&0u32.to_le_bytes()); // dtype f32
+            out.extend_from_slice(&offset.to_le_bytes());
+            offset += 32; // aligned stride, payload 4 bytes inside
+        }
+        // Pad header to 32-alignment, then write payload bytes.
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        out.extend(std::iter::repeat(0u8).take(offset as usize));
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Metadata keys required by Q4Config::from_gguf beyond the T1-09 ones.
+    fn base_meta() -> Vec<(&'static str, Mv)> {
+        vec![
+            ("general.architecture", Mv::Str("qwen4exp".into())),
+            ("qwen4exp.embedding_length", Mv::U64(16)),
+            ("qwen4exp.hyper_connection.count", Mv::U64(1)),
+            ("qwen4exp.hyper_connection.low_rank", Mv::U64(1)),
+            ("qwen4exp.ssm.conv_kernel", Mv::U64(2)),
+            ("qwen4exp.ssm.inner_size", Mv::U64(4)),
+            ("qwen4exp.ssm.state_size", Mv::U64(2)),
+            ("qwen4exp.ssm.time_step_rank", Mv::U64(2)),
+            ("qwen4exp.ssm.group_count", Mv::U64(1)),
+            ("qwen4exp.attention.head_count", Mv::U64(2)),
+            ("qwen4exp.attention.head_count_kv", Mv::U64(2)),
+            ("qwen4exp.attention.key_length", Mv::U64(4)),
+            ("qwen4exp.attention.indexer.head_count", Mv::U64(1)),
+            ("qwen4exp.attention.indexer.key_length", Mv::U64(4)),
+            ("qwen4exp.attention.indexer.top_k", Mv::U64(8)),
+            ("qwen4exp.expert_count", Mv::U64(2)),
+            ("qwen4exp.expert_used_count", Mv::U64(1)),
+            ("qwen4exp.expert_feed_forward_length", Mv::U64(8)),
+            ("qwen4exp.expert_shared_feed_forward_length", Mv::U64(8)),
+            ("qwen4exp.full_attention_interval", Mv::U64(4)),
+        ]
+    }
+
+    fn tmp_gguf(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("t19-{}-{}", std::process::id(), tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("model.gguf")
+    }
+
+    #[test]
+    fn mtp_embedded_block_count_yields_trunk_only() {
+        // The UD-IQ4_XS shape: block_count=41, nextn=1, recurrent array of
+        // length 40 (trunk only), tensors blk.0..blk.40 present.
+        let path = tmp_gguf("mtp-embedded");
+        let mut meta = base_meta();
+        meta.push(("qwen4exp.block_count", Mv::U64(41)));
+        meta.push(("qwen4exp.nextn_predict_layers", Mv::U64(1)));
+        // Trunk recurrent pattern: QSA every 4th layer — (i+1)%4==0 → false.
+        let rec: Vec<u64> = (0..40).map(|i| if (i + 1) % 4 != 0 { 1 } else { 0 }).collect();
+        meta.push(("qwen4exp.attention.recurrent_layers", Mv::ArrU64(rec)));
+        let mut tensors: Vec<String> = vec!["token_embd.weight".into(), "output.weight".into()];
+        for l in 0..41 {
+            tensors.push(format!("blk.{l}.ffn_gate.weight"));
+        }
+        write_test_gguf(&path, meta, &tensors);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let cfg = Q4Config::from_gguf(&g).unwrap();
+        assert_eq!(cfg.n_layer, 40, "trunk must exclude the MTP draft block");
+        assert_eq!(cfg.mtp_layer_idx, Some(40), "draft index preserved for T2-10");
+        assert_eq!(cfg.recurrent.len(), 40);
+        assert!(!cfg.recurrent[39], "layer 39 is QSA by the (i+1)%4==0 rule");
+        assert!(cfg.recurrent[38], "layer 38 is recurrent GDN");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn draft_only_gguf_rejected_with_mtp_model_hint() {
+        // The external draft file shape: nextn metadata present, tensors
+        // carry ONLY blk.40.* plus embedding/output — no trunk at all.
+        let path = tmp_gguf("draft-only");
+        let mut meta = base_meta();
+        meta.push(("qwen4exp.block_count", Mv::U64(41)));
+        meta.push(("qwen4exp.nextn_predict_layers", Mv::U64(1)));
+        let mut tensors: Vec<String> = vec!["token_embd.weight".into(), "output.weight".into()];
+        for suf in ["attn_q.weight", "ffn_gate.weight", "ffn_up.weight"] {
+            tensors.push(format!("blk.40.{suf}"));
+        }
+        write_test_gguf(&path, meta, &tensors);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = Q4Config::from_gguf(&g).err().expect("draft-only must be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains("--mtp-model"), "error must point at the right flag: {msg}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn nextn_zero_is_bit_identical_regression() {
+        // Local Q4_K_M shape: block_count=40, no nextn key at all.
+        let path = tmp_gguf("no-mtp");
+        let mut meta = base_meta();
+        meta.push(("qwen4exp.block_count", Mv::U64(40)));
+        let mut tensors: Vec<String> = vec!["token_embd.weight".into()];
+        for l in 0..40 {
+            tensors.push(format!("blk.{l}.ffn_gate.weight"));
+        }
+        write_test_gguf(&path, meta, &tensors);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let cfg = Q4Config::from_gguf(&g).unwrap();
+        assert_eq!(cfg.n_layer, 40);
+        assert_eq!(cfg.mtp_layer_idx, None);
+        assert_eq!(cfg.recurrent.len(), 40, "fallback pattern fills trunk");
+        assert!(!cfg.recurrent[39] && cfg.recurrent[38], "fallback (i+1)%4 pattern");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn trunk_block_count_rejects_corrupt_shapes() {
+        assert_eq!(crate::model::trunk_block_count(41, 1).unwrap(), 40);
+        assert_eq!(crate::model::trunk_block_count(40, 0).unwrap(), 40);
+        assert!(crate::model::trunk_block_count(41, 42).is_err(), "nextn > block_count");
+        assert!(crate::model::trunk_block_count(1, 1).is_err(), "no trunk left");
+    }
+
+    #[test]
+    fn nextn_two_is_explicitly_unsupported() {
+        let path = tmp_gguf("nextn2");
+        let mut meta = base_meta();
+        meta.push(("qwen4exp.block_count", Mv::U64(42)));
+        meta.push(("qwen4exp.nextn_predict_layers", Mv::U64(2)));
+        let tensors: Vec<String> = vec!["blk.0.ffn_gate.weight".into()];
+        write_test_gguf(&path, meta, &tensors);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = Q4Config::from_gguf(&g).err().expect("nextn=2 must be rejected");
+        assert!(format!("{err}").contains("unsupported nextn_predict_layers"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     fn synthetic_cfg(n_layer: usize) -> Q4Config {
         Q4Config {
             n_layer,
@@ -13659,6 +13875,7 @@ mod tests {
             ple_eos: 0,
             ple_img: 0,
             ple_conv_kern: 1,
+            mtp_layer_idx: None,
         }
     }
 
