@@ -4582,7 +4582,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 // leave the port serving forever with a dead engine behind it.
                 let tick = driver_health.clone();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, |bytes| {
+                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, &driver_health, |bytes| {
                         tick.tick();
                         job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
                     })
@@ -4706,6 +4706,7 @@ fn q4_drive(
     ids: &[u32],
     segments: &[(String, bool)],
     params: &onyxine::sample::GenParams,
+    health: &ServerHealth,
     mut sink: impl FnMut(&[u8]) -> bool,
 ) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
@@ -4786,7 +4787,7 @@ fn q4_drive(
 
     let t_drive = std::time::Instant::now();
     let nprefill = prefill_ids.len();
-    eprintln!("[q4job] start: ids={} reused={} prefill={} processed={} textalign={}", ids.len(), reused, nprefill, sess.processed.len(), suffix_ids.is_some());
+    eprintln!("[q4job] start: ids={} reused={} prefill={} processed={}", ids.len(), reused, nprefill, sess.processed.len());
     let mut logits = Vec::new();
     let mut pf = 0usize;
     // Windowed prefill: chunks of up to win_n positions through forward_win
@@ -4808,6 +4809,11 @@ fn q4_drive(
     // window chunk / every 64 sequential tokens, never mid-window where a
     // weight-cell write could be half-applied.
     let cancelled = |sess: &mut Q4Session| -> bool {
+        // Every cancellation checkpoint doubles as a liveness proof: on a
+        // disk-bound machine a 22-token prefill can take minutes of expert
+        // misses, and without these ticks /ready flapped 503-stale on a
+        // perfectly healthy working driver (caught live).
+        health.tick();
         let hit = params
             .cancel
             .as_ref()
