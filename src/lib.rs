@@ -1,6 +1,7 @@
 pub mod appdata;
 pub mod autotune;
 pub mod capreg;
+pub mod chattpl;
 pub mod cuda;
 pub mod dflash2;
 pub mod cont;
