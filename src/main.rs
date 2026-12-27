@@ -6125,6 +6125,26 @@ async fn flush_utf8_stream(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender
     true
 }
 
+/// Receive the next engine event while watching the response-body channel
+/// itself. During silent chunked prefill there are no token events to send,
+/// so a write-failure-only design discovers disconnects after the whole
+/// prefill. `Sender::closed()` resolves as soon as axum/hyper drops the body
+/// receiver; the cancellation flag then reaches the scheduler within one
+/// prefill chunk or before queued admission (T5-09).
+async fn cont_event_or_client_closed(
+    ev_rx: &mut tokio::sync::mpsc::Receiver<ContEvent>,
+    client_tx: &tokio::sync::mpsc::Sender<StreamMsg>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<ContEvent> {
+    tokio::select! {
+        ev = ev_rx.recv() => ev,
+        _ = client_tx.closed() => {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+}
+
 fn stream_completion(
     state: ServerState,
     segments: Vec<(String, bool)>,
@@ -6165,11 +6185,21 @@ fn stream_completion(
         if cancel_sink.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if ev_tx.try_send(ev).is_err() {
-            // 256-deep backlog means the client is not reading; cancelling
-            // beats both unbounded memory and silently dropped tokens.
-            let _ = est;
-            cancel_sink.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Err(err) = ev_tx.try_send(ev) {
+            match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    // Backpressure is NOT proof of a disconnect — the close
+                    // watcher owns that signal. If the 256-event evidence
+                    // queue fills anyway, cancellation is deliberate memory
+                    // protection: the alternatives are stalling every other
+                    // sequence in the scheduler or silently dropping output.
+                    let _ = est;
+                    cancel_sink.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    cancel_sink.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
     });
     if state.tx.send(req).is_err() {
@@ -6186,21 +6216,7 @@ fn stream_completion(
         let mut pending: Vec<u8> = Vec::new();
         let mut pending_reasoning: Vec<u8> = Vec::new();
         loop {
-            // Watch the response-body channel itself, not only failed token
-            // writes. During a silent chunked prefill there are no token
-            // events to send, so without `tx.closed()` a disconnected SSE
-            // client was discovered only after the whole prefill completed.
-            // Once axum/hyper drops the body receiver this branch flips the
-            // engine cancellation flag; the scheduler then stops within one
-            // prefill chunk or drops the still-queued request before
-            // admission (T5-09).
-            let next_ev = tokio::select! {
-                ev = ev_rx.recv() => ev,
-                _ = tx.closed() => {
-                    cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
-                    None
-                }
-            };
+            let next_ev = cont_event_or_client_closed(&mut ev_rx, &tx, &cancel2).await;
             match next_ev {
                 Some(ContEvent::Token(tokid, bytes)) => {
                     if let Some(f) = muse_filter.as_mut() {
@@ -6509,6 +6525,24 @@ mod t501_tests {
 
         h.set_phase(EnginePhase::Failed("driver died".into()));
         assert!(!h.ready_now(&h.phase()), "failed is never ready");
+    }
+}
+
+#[cfg(test)]
+mod t509_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn close_watcher_marks_cancel_without_waiting_for_engine_event() {
+        let (_engine_tx, mut engine_rx) = tokio::sync::mpsc::channel::<ContEvent>(1);
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel::<StreamMsg>(1);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        drop(client_rx);
+
+        let got = cont_event_or_client_closed(&mut engine_rx, &client_tx, &cancel).await;
+
+        assert!(got.is_none(), "closed watcher must win even with no engine event");
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
 
