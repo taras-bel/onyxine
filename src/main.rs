@@ -4301,7 +4301,9 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                 match r {
                     Ok(Ok((pt, ct, finish))) => {
                         job_send_terminal(&job.tx, StreamMsg::Finish(finish));
-                        job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct });
+                        // m5 sessions prefill every job from scratch — no
+                        // reuse exists to report, so cached is honestly zero.
+                        job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct, cached_tokens: 0 });
                     }
                     Ok(Err(e)) => {
                         job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
@@ -4571,9 +4573,9 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                     })
                 }));
                 match r {
-                    Ok(Ok((pt, ct, finish))) => {
+                    Ok(Ok((pt, ct, finish, cached))) => {
                         job_send_terminal(&job.tx, StreamMsg::Finish(finish));
-                        job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct });
+                        job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct, cached_tokens: cached });
                     }
                     Ok(Err(e)) => {
                         job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
@@ -4675,7 +4677,7 @@ fn q4_drive(
     segments: &[(String, bool)],
     params: &onyxine::sample::GenParams,
     mut sink: impl FnMut(&[u8]) -> bool,
-) -> Result<(usize, usize, &'static str)> {
+) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
 
     // Prefix reuse: the session state is valid for exactly `processed`.
@@ -4951,7 +4953,7 @@ fn q4_drive(
         sink(&rest);
     }
     eprintln!("[q4job] done: finish={finish} generated={generated} in {:.1}s", t_drive.elapsed().as_secs_f64());
-    Ok((reused + nprefill, generated, finish))
+    Ok((reused + nprefill, generated, finish, reused))
 }
 
 async fn q4_run_request(
@@ -4987,13 +4989,13 @@ async fn q4_run_request(
         let _permit = permit;
         let mut rx = rx;
         let mut text = String::new();
-        let mut usage = (0usize, 0usize);
+        let mut usage = (0usize, 0usize, 0usize);
         let mut finish = "stop";
         while let Some(msg) = rx.recv().await {
             match msg {
                 StreamMsg::Text(c) => text.push_str(&c),
-                StreamMsg::Usage { prompt_tokens, completion_tokens } => {
-                    usage = (prompt_tokens, completion_tokens);
+                StreamMsg::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
+                    usage = (prompt_tokens, completion_tokens, cached_tokens);
                 }
                 StreamMsg::Finish(f) => {
                     finish = f;
@@ -5003,7 +5005,7 @@ async fn q4_run_request(
                 _ => {}
             }
         }
-        let (pt, ct) = usage;
+        let (pt, ct, cached) = usage;
         let body = if chat {
             serde_json::json!({
                 "id": unique_id("chatcmpl"),
@@ -5015,7 +5017,7 @@ async fn q4_run_request(
                     "message": {"role": "assistant", "content": text},
                     "finish_reason": finish
                 }],
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
             })
         } else {
             serde_json::json!({
@@ -5024,7 +5026,7 @@ async fn q4_run_request(
                 "created": now_secs(),
                 "model": model_id,
                 "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
             })
         };
         return axum::Json(body).into_response();
@@ -5078,13 +5080,14 @@ async fn q4_run_request(
                 };
                 Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
             }
-            StreamMsg::Usage { prompt_tokens, completion_tokens } => {
+            StreamMsg::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
                 if include_usage {
                     let usage = serde_json::json!({
                         "usage": {
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens}
                         }
                     });
                     Some(axum::response::sse::Event::default().data(env(serde_json::json!([]), usage)))
@@ -5219,7 +5222,7 @@ async fn chat_completions(
         Err(resp) => return resp,
     };
     match complete(state, ids, params).await {
-        Ok((text, reasoning, pt, ct, finish)) => axum::Json(serde_json::json!({
+        Ok((text, reasoning, pt, ct, finish, cached)) => axum::Json(serde_json::json!({
             "id": unique_id("chatcmpl"),
             "object": "chat.completion",
             "created": now_secs(),
@@ -5229,7 +5232,7 @@ async fn chat_completions(
                 "message": {"role": "assistant", "content": text, "reasoning_content": reasoning},
                 "finish_reason": finish
             }],
-            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
         }))
         .into_response(),
         Err(e) => error_json(&format!("generation failed: {e}")),
@@ -5268,13 +5271,13 @@ async fn completions(
         Err(resp) => return resp,
     };
     match complete(state, ids, params).await {
-        Ok((text, _reasoning, pt, ct, finish)) => axum::Json(serde_json::json!({
+        Ok((text, _reasoning, pt, ct, finish, cached)) => axum::Json(serde_json::json!({
             "id": unique_id("cmpl"),
             "object": "text_completion",
             "created": now_secs(),
             "model": model_id,
             "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
         }))
         .into_response(),
         Err(e) => error_json(&format!("generation failed: {e}")),
@@ -5749,7 +5752,7 @@ async fn complete(
     state: ServerState,
     ids: Vec<u32>,
     params: GenParams,
-) -> Result<(String, String, usize, usize, &'static str)> {
+) -> Result<(String, String, usize, usize, &'static str, usize)> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
     let mut params = params;
@@ -5783,11 +5786,11 @@ async fn complete(
                     out.extend_from_slice(&bytes);
                 }
             }
-            Some(ContEvent::Done { prompt_tokens, generated, error, finish }) => {
+            Some(ContEvent::Done { prompt_tokens, generated, cached_tokens, error, finish }) => {
                 if let Some(e) = error {
                     anyhow::bail!("{e}");
                 }
-                return Ok((String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&reasoning).to_string(), prompt_tokens, generated, finish));
+                return Ok((String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&reasoning).to_string(), prompt_tokens, generated, finish, cached_tokens));
             }
             None => anyhow::bail!("scheduler stopped"),
         }
@@ -5809,6 +5812,10 @@ enum StreamMsg {
     Usage {
         prompt_tokens: usize,
         completion_tokens: usize,
+        /// Prompt tokens served from cache rather than computed — the
+        /// prefix-cache hit in continuous batching, the session rewind in
+        /// the serialized q4 drivers. Zero where no reuse exists.
+        cached_tokens: usize,
     },
     Err(String),
     End,
@@ -5922,7 +5929,7 @@ fn stream_completion(
                         cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Some(ContEvent::Done { error, finish, prompt_tokens, generated, .. }) => {
+                Some(ContEvent::Done { error, finish, prompt_tokens, generated, cached_tokens, .. }) => {
                     if !pending_reasoning.is_empty() {
                         let _ = tx.send(StreamMsg::Reasoning(String::from_utf8_lossy(&pending_reasoning).to_string())).await;
                     }
@@ -5939,6 +5946,7 @@ fn stream_completion(
                         let _ = tx.send(StreamMsg::Usage {
                             prompt_tokens,
                             completion_tokens: generated,
+                            cached_tokens,
                         }).await;
                     }
                     let _ = tx.send(StreamMsg::End).await;
@@ -5994,13 +6002,14 @@ fn stream_completion(
                 };
                 Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
             }
-            StreamMsg::Usage { prompt_tokens, completion_tokens } => {
+            StreamMsg::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
                 if include_usage {
                     let usage = serde_json::json!({
                         "usage": {
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens}
                         }
                     });
                     Some(axum::response::sse::Event::default().data(env(serde_json::json!([]), usage)))

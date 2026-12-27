@@ -19,6 +19,9 @@ pub enum ContEvent {
     Done {
         prompt_tokens: usize,
         generated: usize,
+        /// Prompt tokens served from the prefix cache instead of being
+        /// forwarded — the value OpenAI reports as cached_tokens.
+        cached_tokens: usize,
         error: Option<String>,
         /// Why generation ended: "stop" (eos/eot/stop-string), "length"
         /// (max_tokens or context full), "cancel" (client disconnect or
@@ -71,6 +74,10 @@ struct Active {
     prompt_cursor: usize,
     /// Number of complete prompt blocks already registered in the prefix cache.
     cached_blocks: usize,
+    /// Prompt tokens served by the admission-time prefix hit. cached_blocks
+    /// itself keeps advancing as new blocks register, so the honest cache-hit
+    /// count for usage reporting has to be frozen here.
+    prefix_hit_tokens: usize,
     /// Prefix chain hash up to `cached_blocks` blocks.
     prefix_hash: u64,
     /// Token to forward for the next decode step.
@@ -177,9 +184,11 @@ impl ContEngine {
             (a.sink)(ContEvent::Token(a.last_id, tail));
         }
         self.engine.free_seq(&mut a.kv);
+        let cached = a.prefix_hit_tokens;
         (a.sink)(ContEvent::Done {
             prompt_tokens: a.prompt_tokens,
             generated: a.generated,
+            cached_tokens: cached,
             error: None,
             finish: a.stop_reason,
         });
@@ -188,9 +197,11 @@ impl ContEngine {
 
     fn fail(&mut self, a: &mut Active, msg: String) {
         self.engine.free_seq(&mut a.kv);
+        let cached = a.prefix_hit_tokens;
         (a.sink)(ContEvent::Done {
             prompt_tokens: a.prompt_tokens,
             generated: a.generated,
+            cached_tokens: cached,
             error: Some(msg),
             finish: "error",
         });
@@ -203,14 +214,14 @@ impl ContEngine {
         let ContRequest { ids, params, mut sink } = req;
         let pt = ids.len();
         let fail = |sink: &mut Box<dyn FnMut(ContEvent) + Send>, pt: usize, msg: String| {
-            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, error: Some(msg), finish: "error" });
+            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, cached_tokens: 0, error: Some(msg), finish: "error" });
         };
         if ids.is_empty() {
             fail(&mut sink, 0, "empty prompt".into());
             return;
         }
         if params.max_tokens == 0 {
-            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, error: None, finish: "length" });
+            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, cached_tokens: 0, error: None, finish: "length" });
             return;
         }
         if ids.len() > self.engine.ctx {
@@ -252,6 +263,7 @@ impl ContEngine {
             eos,
             prompt_cursor: matched * KV_BLOCK,
             cached_blocks: matched,
+            prefix_hit_tokens: matched * KV_BLOCK,
             prefix_hash,
             feed: None,
             stop_reason: "stop",
