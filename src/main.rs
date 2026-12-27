@@ -506,83 +506,108 @@ fn invalid_message_role_response(err: &InvalidMessageRole) -> axum::response::Re
     )
 }
 
-fn muse_segments(system: &str, turns: &[(ChatRole, String)], reasoning_effort: Option<&str>) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut push = |text: String, markup: bool| {
+/// Builder for server-rendered prompt segments. The only public constructors
+/// are deliberately asymmetric: `lit` is for fixed trusted template literals
+/// and may parse special tokens, while `user` is for every client-controlled
+/// string and never does. Adjacent pieces of the same class merge exactly as
+/// the previous tuple renderer did, so tokenization behavior is unchanged.
+#[derive(Default)]
+struct PromptSegments(Vec<(String, bool)>);
+
+impl PromptSegments {
+    fn push_piece(&mut self, text: &str, markup: bool) {
         if text.is_empty() {
             return;
         }
-        if let Some(last) = out.last_mut() {
+        if let Some(last) = self.0.last_mut() {
             if last.1 == markup {
-                last.0.push_str(&text);
+                last.0.push_str(text);
                 return;
             }
         }
-        out.push((text, markup));
-    };
-    push("<|start|>system<|message|>".to_string(), true);
+        self.0.push((text.to_string(), markup));
+    }
+
+    fn lit(&mut self, text: impl AsRef<str>) {
+        self.push_piece(text.as_ref(), true);
+    }
+
+    fn user(&mut self, text: impl AsRef<str>) {
+        self.push_piece(text.as_ref(), false);
+    }
+
+    fn into_vec(self) -> Vec<(String, bool)> {
+        self.0
+    }
+}
+
+fn muse_segments(system: &str, turns: &[(ChatRole, String)], reasoning_effort: Option<&str>) -> Vec<(String, bool)> {
+    let mut out = PromptSegments::default();
+    out.lit("<|start|>system<|message|>");
     let sys = muse_system_segments(system, reasoning_effort);
-    push(sys.0, sys.1);
-    push("<|eot|>".to_string(), true);
+    out.user(sys.0);
+    out.lit("<|eot|>");
     for (role, content) in turns {
         match role {
             ChatRole::Assistant => {
-                push("<|start|>assistant to=user<|message|>".to_string(), true);
-                push(muse_escape(content), false);
-                push("<|eot|>".to_string(), true);
+                out.lit("<|start|>assistant to=user<|message|>");
+                out.user(muse_escape(content));
+                out.lit("<|eot|>");
             }
             ChatRole::System => {
-                push("<|start|>system<|message|>".to_string(), true);
-                push(muse_escape(content), false);
-                push("<|eot|>".to_string(), true);
+                out.lit("<|start|>system<|message|>");
+                out.user(muse_escape(content));
+                out.lit("<|eot|>");
             }
             ChatRole::Developer => {
-                push("<|start|>developer<|message|>".to_string(), true);
-                push(muse_escape(content), false);
-                push("<|eot|>".to_string(), true);
+                out.lit("<|start|>developer<|message|>");
+                out.user(muse_escape(content));
+                out.lit("<|eot|>");
             }
             // Muse has no distinct tool turn in the built-in fallback; tool
             // results are carried as a fixed user turn until T5-07/T5-08 own
             // the full template/tool protocol.
             ChatRole::User | ChatRole::Tool => {
-                push("<|start|>user<|message|>".to_string(), true);
-                push(muse_escape(content), false);
-                push("<|eot|>".to_string(), true);
+                out.lit("<|start|>user<|message|>");
+                out.user(muse_escape(content));
+                out.lit("<|eot|>");
             }
         }
     }
-    push("<|start|>assistant".to_string(), true);
-    out
+    out.lit("<|start|>assistant");
+    out.into_vec()
 }
 
 /// Wrap a single user message in a chat template. `plain` leaves it untouched.
 /// Segmented chat-template wrapping: template markup parses control tokens,
 /// the user prompt stays literal (A06). Plain template passes bytes through.
 fn wrap_segments(prompt: &str, template: &str) -> Vec<(String, bool)> {
+    let mut out = PromptSegments::default();
     match template.to_lowercase().as_str() {
-        "chatml" | "qwen" => vec![
-            ("<|im_start|>user\n".to_string(), true),
-            (prompt.to_string(), false),
-            ("<|im_end|>\n<|im_start|>assistant\n".to_string(), true),
-        ],
-        "llama2" => vec![
-            ("[INST] ".to_string(), true),
-            (prompt.to_string(), false),
-            (" [/INST]".to_string(), true),
-        ],
-        "muse" | "muse-glimmer" => muse_segments("", &[(ChatRole::User, prompt.to_string())], None),
+        "chatml" | "qwen" => {
+            out.lit("<|im_start|>user\n");
+            out.user(prompt);
+            out.lit("<|im_end|>\n<|im_start|>assistant\n");
+        }
+        "llama2" => {
+            out.lit("[INST] ");
+            out.user(prompt);
+            out.lit(" [/INST]");
+        }
+        "muse" | "muse-glimmer" => return muse_segments("", &[(ChatRole::User, prompt.to_string())], None),
         // Gemma4 canonical turn structure (from the model's bundled chat
         // template): an empty system turn carrying only the think marker,
         // then the user turn, then the model turn opener. Control tokens use
         // the inverted-bracket spelling <|turn> … <turn|> and must be atomic
         // input units — as ordinary text they are meaningless byte pieces.
-        "gemma4" => vec![
-            ("<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n".to_string(), true),
-            (prompt.to_string(), false),
-            ("<turn|>\n<|turn>model\n".to_string(), true),
-        ],
-        _ => vec![(prompt.to_string(), false)],
+        "gemma4" => {
+            out.lit("<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n");
+            out.user(prompt);
+            out.lit("<turn|>\n<|turn>model\n");
+        }
+        _ => out.user(prompt),
     }
+    out.into_vec()
 }
 
 fn init_threads(threads: usize) {
@@ -5981,8 +6006,10 @@ fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
 /// Render the request into (text, parse_specials) segments. Template markup
 /// is tagged for control-token parsing; message content is always literal,
 /// so user text containing the literal string `<|im_end|>` cannot forge a
-/// role boundary (A06). Raw completion prompts are a single literal segment:
-/// their bytes must reach the model exactly as sent (A09).
+/// role boundary (A06). Raw completion prompts are the deliberate exception:
+/// one pre-rendered specials-privileged segment, matching llama.cpp's client-
+/// owned-template contract. That privilege is meaningful only behind the
+/// loopback/Host-header/CORS/API-key boundary installed in T5-02 (A09/T5-11).
 fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(String, bool)>, InvalidMessageRole> {
     if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
         // Raw completions are pre-rendered prompts: the client owns the
@@ -5990,9 +6017,15 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
         // result here), so control tokens must parse atomically — otherwise
         // <|im_start|> reaches the model as meaningless text pieces and the
         // turn structure never forms. llama.cpp's /completion behaves the
-        // same way. The injection defense still applies where it belongs:
-        // user CONTENT inside server-rendered chat templates stays literal.
-        return Ok(vec![(p.to_string(), true)]);
+        // same way. This is a privileged pre-rendered surface: when the
+        // server is exposed beyond the local GUI, T5-02's loopback/Host/CORS
+        // and API-key gates are the boundary that keeps untrusted network
+        // clients from minting control tokens here. The injection defense
+        // still applies where it belongs: user CONTENT inside server-rendered
+        // chat templates stays literal.
+        let mut out = PromptSegments::default();
+        out.lit(p);
+        return Ok(out.into_vec());
     }
     let mut system = String::new();
     let mut turns: Vec<(ChatRole, String)> = Vec::new();
@@ -6019,28 +6052,16 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
             }
         }
     }
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut push = |text: String, markup: bool| {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(last) = out.last_mut() {
-            if last.1 == markup {
-                last.0.push_str(&text);
-                return;
-            }
-        }
-        out.push((text, markup));
-    };
+    let mut out = PromptSegments::default();
     if t == "muse" || t == "muse-glimmer" {
         let reasoning_effort = body.get("reasoning_effort").and_then(|v| v.as_str());
         return Ok(muse_segments(&system, &turns, reasoning_effort));
     }
     if t == "chatml" || t == "qwen" {
         if !system.is_empty() {
-            push("<|im_start|>system\n".to_string(), true);
-            push(system.clone(), false);
-            push("<|im_end|>\n".to_string(), true);
+            out.lit("<|im_start|>system\n");
+            out.user(&system);
+            out.lit("<|im_end|>\n");
         }
         for (r, c) in &turns {
             // Fixed literals only. In particular developer has already been
@@ -6053,28 +6074,28 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
                 ChatRole::Assistant => "assistant",
                 ChatRole::Tool => "tool",
             };
-            push(format!("<|im_start|>{role_lit}\n"), true);
-            push(c.clone(), false);
-            push("<|im_end|>\n".to_string(), true);
+            out.lit(format!("<|im_start|>{role_lit}\n"));
+            out.user(c);
+            out.lit("<|im_end|>\n");
         }
-        push("<|im_start|>assistant\n".to_string(), true);
-        return Ok(out);
+        out.lit("<|im_start|>assistant\n");
+        return Ok(out.into_vec());
     }
     if t == "llama2" {
         if !system.is_empty() {
-            push(system.clone(), false);
-            push(" ".to_string(), true);
+            out.user(&system);
+            out.lit(" ");
         }
         for (r, c) in &turns {
             if *r == ChatRole::Assistant {
-                push(c.clone(), false);
+                out.user(c);
             } else {
-                push("[INST] ".to_string(), true);
-                push(c.clone(), false);
-                push(" [/INST]".to_string(), true);
+                out.lit("[INST] ");
+                out.user(c);
+                out.lit(" [/INST]");
             }
         }
-        return Ok(out);
+        return Ok(out.into_vec());
     }
     // plain: join message contents, all literal
     let mut s = system;
@@ -6084,7 +6105,9 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
         }
         s.push_str(c);
     }
-    Ok(vec![(s, false)])
+    let mut out = PromptSegments::default();
+    out.user(s);
+    Ok(out.into_vec())
 }
 
 /// Encode template segments the same way the CLI does (with BOS when the
