@@ -3492,6 +3492,8 @@ struct Server {
     model: std::sync::Arc<Model>,
     /// Requests go to the continuous-batching scheduler thread.
     tx: std::sync::mpsc::Sender<ContRequest>,
+    /// T5-01 honest-state handle shared with the scheduler thread.
+    health: ServerHealth,
     template: String,
     /// Wire-visible model id (file stem of the loaded weights).
     model_id: String,
@@ -3560,10 +3562,13 @@ async fn serve(
     let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
     println!("[+] device: {}", model.device_description());
     let (tx, rx) = std::sync::mpsc::channel::<ContRequest>();
+    let health = ServerHealth::new();
+    let sched_health = health.clone();
     let sched = std::thread::Builder::new()
         .name("onyxine-scheduler".to_string())
         .spawn(move || {
             let mut cont = ContEngine::new(engine);
+            sched_health.set_phase(EnginePhase::Ready);
             loop {
                 loop {
                     match rx.try_recv() {
@@ -3571,19 +3576,36 @@ async fn serve(
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             let _ = cont.run_until_idle();
+                            sched_health.set_phase(EnginePhase::Failed("scheduler exited".into()));
                             return;
                         }
                     }
                 }
                 if cont.has_work() {
+                    // Every decode step is a heartbeat: the batched engine
+                    // ticks far more often than the staleness bound whenever
+                    // real work flows, and an idle server ticks on the
+                    // recv-path below only when a request arrives — idle
+                    // freshness is carried by the Ready transition itself.
                     if let Err(e) = cont.step() {
                         eprintln!("[scheduler] step failed: {e}");
                         cont.fail_all(&format!("{e}"));
                     }
+                    sched_health.tick();
                 } else {
-                    match rx.recv() {
+                    // Idle waiting must still heartbeat: a server with zero
+                    // traffic is healthy, but indistinguishable from a wedged
+                    // one without ticks. Wake at least twice per staleness
+                    // bound to prove the thread is alive and schedulable.
+                    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
                         Ok(req) => cont.submit(req),
-                        Err(_) => return,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            sched_health.tick();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            sched_health.set_phase(EnginePhase::Failed("scheduler exited".into()));
+                            return;
+                        }
                     }
                 }
             }
@@ -3595,6 +3617,7 @@ async fn serve(
     let state = std::sync::Arc::new(Server {
         model,
         tx,
+        health,
         template: template.to_string(),
         model_id: model_id_from_path(path),
         util_cap,
@@ -3603,7 +3626,9 @@ async fn serve(
         inflight_tokens: std::sync::atomic::AtomicUsize::new(0),
     });
     let app = axum::Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/live", get(live_cont))
+        .route("/ready", get(ready_cont))
+        .route("/health", get(ready_cont))
         .route("/v1/models", get(models_cont))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -3632,30 +3657,93 @@ fn model_id_from_path(path: &std::path::Path) -> String {
         .to_string()
 }
 
+/// T5-01 cont-server twins of the q4 handlers — axum types handlers on the
+/// exact State parameter, so the shared evaluation lives in ServerHealth
+/// and these thin wrappers only adapt the state type.
+async fn live_cont() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "alive"}))
+}
+
+async fn ready_cont(
+    axum::extract::State(state): axum::extract::State<ServerState>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let phase = state.health.phase();
+    let fresh = state.health.ready_now(&phase);
+    let (code, body) = readiness_response(&phase, fresh, &state.model_id);
+    (
+        axum::http::StatusCode::from_u16(code).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(body),
+    )
+}
+
 async fn models_cont(
     axum::extract::State(state): axum::extract::State<ServerState>,
 ) -> axum::Json<serde_json::Value> {
+    // Same T5-01 contract as models_q4: presence in `data` is not a health
+    // signal; honest state rides in the vendor extension, /ready is truth.
+    let phase = state.health.phase();
+    let ready = state.health.ready_now(&phase);
     axum::Json(serde_json::json!({
         "object": "list",
         "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}],
         // T7-09 wire transition: namespaced extension key identifying the
         // engine build. `x_`-prefixed keys are the OpenAI-spec-compliant way
         // to carry vendor extensions; clients that do not know it ignore it.
-        "x_onyxine": {"engine": "onyxine", "version": env!("CARGO_PKG_VERSION")}
+        "x_onyxine": {
+            "engine": "onyxine",
+            "version": env!("CARGO_PKG_VERSION"),
+            "loaded": !matches!(phase, EnginePhase::Loading),
+            "ready": ready,
+            "status": phase.to_string(),
+        }
     }))
 }
 
 async fn models_q4(
     axum::extract::State(state): axum::extract::State<Q4ServerState>,
 ) -> axum::Json<serde_json::Value> {
+    // T5-01: the models payload must not double as a health signal — a model
+    // id in `data` means "this server serves this model", not "it is ready".
+    // The honest load/readiness state rides in the vendor extension, and
+    // /ready remains the authoritative routing signal (Opaline poll contract).
+    let phase = state.health.phase();
+    let ready = state.health.ready_now(&phase);
     axum::Json(serde_json::json!({
         "object": "list",
         "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}],
         // T7-09 wire transition: namespaced extension key identifying the
         // engine build. `x_`-prefixed keys are the OpenAI-spec-compliant way
         // to carry vendor extensions; clients that do not know it ignore it.
-        "x_onyxine": {"engine": "onyxine", "version": env!("CARGO_PKG_VERSION")}
+        "x_onyxine": {
+            "engine": "onyxine",
+            "version": env!("CARGO_PKG_VERSION"),
+            "loaded": !matches!(phase, EnginePhase::Loading),
+            "ready": ready,
+            "status": phase.to_string(),
+        }
     }))
+}
+
+/// T5-01: process liveness — answers even while weights are still loading,
+/// which is exactly what container/orchestrator liveness probes need.
+async fn live_q4() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "alive"}))
+}
+
+/// T5-01: readiness — the ONLY signal clients may route traffic on. 200
+/// requires both the Ready phase and a fresh driver heartbeat; Loading and
+/// Failed are honest 503s with a machine-readable reason, so polling GUIs
+/// can render the actual state instead of guessing from connection errors.
+async fn ready_q4(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let phase = state.health.phase();
+    let fresh = state.health.ready_now(&phase);
+    let (code, body) = readiness_response(&phase, fresh, &state.model_id);
+    (
+        axum::http::StatusCode::from_u16(code).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(body),
+    )
 }
 
 // ---- qwen4exp serialized server -----------------------------------------
@@ -3696,6 +3784,119 @@ struct Q4Job {
     tx: tokio::sync::mpsc::Sender<StreamMsg>,
 }
 
+// ---- T5-01: honest server state machine ----------------------------------
+//
+// Every serve_* binary shares one discipline: the HTTP port answers /live
+// for process liveness, while /ready (and the /health compatibility alias)
+// tells the truth about the engine — Loading, Ready, or Failed. Before this
+// existed, a driver thread that died during model load left the port serving
+// a static "ok" forever, and Opaline's provider scan rediscovered the corpse
+// as a healthy backend on every sweep.
+//
+// Two channels because their update rates differ by orders of magnitude:
+// phase transitions are rare and use a watch channel (handlers always read
+// the latest), while the heartbeat ticks per generated token and would
+// flood a watch with notifications nobody needs — a plain atomic carries it.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EnginePhase {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+impl std::fmt::Display for EnginePhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnginePhase::Loading => write!(f, "loading"),
+            EnginePhase::Ready => write!(f, "ready"),
+            EnginePhase::Failed(e) => write!(f, "failed: {e}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ServerHealth {
+    phase_tx: std::sync::Arc<tokio::sync::watch::Sender<EnginePhase>>,
+    last_tick_unix_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ServerHealth {
+    fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(EnginePhase::Loading);
+        // The receiver is deliberately dropped: handlers read the current
+        // phase through Sender::borrow, which always sees the latest value
+        // without needing a live receiver slot.
+        Self {
+            phase_tx: std::sync::Arc::new(tx),
+            last_tick_unix_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_unix_ms())),
+        }
+    }
+
+    fn phase(&self) -> EnginePhase {
+        self.phase_tx.borrow().clone()
+    }
+
+    fn set_phase(&self, phase: EnginePhase) {
+        // send_replace, not send: watch::send silently fails when no
+        // Receiver instance exists anywhere — and this design deliberately
+        // drops them all, reading through Sender::borrow instead (caught by
+        // the unit test: every transition vanished). send_replace writes
+        // unconditionally.
+        let _ = self.phase_tx.send_replace(phase);
+        self.tick();
+    }
+
+    fn tick(&self) {
+        self.last_tick_unix_ms
+            .store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Heartbeat freshness bound. A long prefill produces no tokens for
+    /// tens of seconds on disk-bound loads; streaming tokens tick far more
+    /// often. 90 s separates a genuinely wedged driver thread (no tick at
+    /// all — the panic path sets Failed explicitly) from a slow-but-alive
+    /// prefill without false positives.
+    const STALE_MS: u64 = 90_000;
+
+    fn ready_now(&self, phase: &EnginePhase) -> bool {
+        *phase == EnginePhase::Ready
+            && now_unix_ms().saturating_sub(self.last_tick_unix_ms.load(std::sync::atomic::Ordering::Relaxed))
+                < Self::STALE_MS
+    }
+}
+
+/// Pure readiness evaluation shared by every serve_* handler — factored out
+/// so the matrix is unit-testable without constructing engines or routers.
+/// Returns (http_status, body_json).
+fn readiness_response(phase: &EnginePhase, fresh: bool, model_id: &str) -> (u16, serde_json::Value) {
+    match (phase, fresh) {
+        (EnginePhase::Ready, true) => (
+            200,
+            serde_json::json!({"status": "ok", "model": model_id}),
+        ),
+        (EnginePhase::Ready, false) => (
+            503,
+            serde_json::json!({
+                "status": "error",
+                "error": "driver heartbeat stale — the engine thread is wedged or dead"
+            }),
+        ),
+        (EnginePhase::Loading, _) => (503, serde_json::json!({"status": "loading"})),
+        (EnginePhase::Failed(e), _) => (
+            503,
+            serde_json::json!({"status": "error", "error": e}),
+        ),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 struct Q4Server {
     tok: onyxine::tokenizer::Tokenizer,
     bos: Option<u32>,
@@ -3703,6 +3904,8 @@ struct Q4Server {
     job_tx: std::sync::mpsc::Sender<Q4Job>,
     /// Wire-visible model id (file stem of the loaded weights).
     model_id: String,
+    /// T5-01 honest-state handle shared with the driver thread.
+    health: ServerHealth,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -3726,6 +3929,8 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
 
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
     let path2 = path.clone();
+    let health = ServerHealth::new();
+    let driver_health = health.clone();
     std::thread::Builder::new()
         .name("mistral5-driver".into())
         .spawn(move || {
@@ -3733,6 +3938,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("[mistral5-server] gguf open failed: {e}");
+                    driver_health.set_phase(EnginePhase::Failed(format!("gguf open failed: {e}")));
                     return;
                 }
             };
@@ -3740,6 +3946,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("[mistral5-server] config parse failed: {e}");
+                    driver_health.set_phase(EnginePhase::Failed(format!("config parse failed: {e}")));
                     return;
                 }
             };
@@ -3750,6 +3957,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
                     Ok(c) => c.map(std::sync::Arc::new),
                     Err(e) => {
                         eprintln!("[mistral5-server] {e}");
+                        driver_health.set_phase(EnginePhase::Failed(format!("{e}")));
                         return;
                     }
                 }
@@ -3758,6 +3966,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("[mistral5-server] gguf reopen failed: {e}");
+                    driver_health.set_phase(EnginePhase::Failed(format!("gguf reopen failed: {e}")));
                     return;
                 }
             };
@@ -3769,6 +3978,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
             let equipped = m5_setup_devfull(&w, &cfg);
             let mut dev = equipped.dev;
             let mut exgpu = equipped.exgpu;
+            driver_health.set_phase(EnginePhase::Ready);
             eprintln!("[mistral5-server] driver ready");
             while let Ok(job) = job_rx.recv() {
                 // fresh host state per job; equipment migrates in and back out
@@ -3778,22 +3988,36 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
                 if let Some(d) = &ctx.dev {
                     d.reset_state();
                 }
-                let r = m5_drive(&w, &dtok, &mut ctx, &job.ids, &job.params, |bytes| {
-                    job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
-                });
+                let tick = driver_health.clone();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    m5_drive(&w, &dtok, &mut ctx, &job.ids, &job.params, |bytes| {
+                        tick.tick();
+                        job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
+                    })
+                }));
                 dev = ctx.dev.take();
                 exgpu = ctx.exgpu.take();
                 drop(ctx);
                 match r {
-                    Ok((pt, ct, finish)) => {
+                    Ok(Ok((pt, ct, finish))) => {
                         let _ = job.tx.blocking_send(StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = job.tx.blocking_send(StreamMsg::Err(format!("{e}")));
+                    }
+                    Err(_) => {
+                        let _ = job.tx.blocking_send(StreamMsg::Err("engine panicked mid-generation".to_string()));
+                        let _ = job.tx.blocking_send(StreamMsg::End);
+                        driver_health.set_phase(EnginePhase::Failed(
+                            "engine panicked during generation — restart the server".into(),
+                        ));
+                        return;
                     }
                 }
                 let _ = job.tx.blocking_send(StreamMsg::End);
+                driver_health.tick();
             }
+            driver_health.set_phase(EnginePhase::Failed("driver thread exited".into()));
         })
         .context("spawning mistral5 driver thread")?;
 
@@ -3803,9 +4027,12 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
         template: template.to_string(),
         job_tx,
         model_id: model_id_from_path(path),
+        health,
     });
     let app = axum::Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/live", get(live_q4))
+        .route("/ready", get(ready_q4))
+        .route("/health", get(ready_q4))
         .route("/v1/models", get(models_q4))
         .route("/v1/chat/completions", post(q4_chat_completions))
         .route("/v1/completions", post(q4_completions))
@@ -3815,7 +4042,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] onyxine serving mistral5 on http://{addr} (serialized single session, devfull)");
+    println!("[+] onyxine serving mistral5 on http://{addr} (serialized single session, devfull; /live + /ready honest)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -3987,13 +4214,20 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
 
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
     let path2 = path.clone();
+    let health = ServerHealth::new();
+    let driver_health = health.clone();
     std::thread::Builder::new()
         .name("qwen4exp-driver".into())
         .spawn(move || {
+            // T5-01: the phase machine mirrors what actually happens in this
+            // thread. Any exit path — load failure, panic, channel close —
+            // must land in Failed, because the HTTP port outlives us and
+            // clients route on /ready.
             let eng = match Q4Exp::load(&path2) {
                 Ok(e) => std::sync::Arc::new(e),
                 Err(e) => {
                     eprintln!("[qwen4exp-server] model load failed: {e}");
+                    driver_health.set_phase(EnginePhase::Failed(format!("model load failed: {e}")));
                     return;
                 }
             };
@@ -4003,27 +4237,49 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
                 text_form: Vec::new(),
                 ckpt: None,
             };
+            driver_health.set_phase(EnginePhase::Ready);
             eprintln!("[qwen4exp-server] driver ready");
             let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
             let dtok = Tokenizer::from_gguf(&gg2).expect("driver tokenizer");
             while let Ok(job) = job_rx.recv() {
-                let r = q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, |bytes| {
-                    job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
-                });
+                // The heartbeat ticks per streamed token: a driver deep in a
+                // 60-second prefill is alive, one that stopped ticking mid-
+                // stream is not. Panic containment: one poisoned job must not
+                // leave the port serving forever with a dead engine behind it.
+                let tick = driver_health.clone();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, |bytes| {
+                        tick.tick();
+                        job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
+                    })
+                }));
                 match r {
-                    Ok((pt, ct, finish)) => {
+                    Ok(Ok((pt, ct, finish))) => {
                         let _ = job.tx.blocking_send(StreamMsg::Done {
                             prompt_tokens: pt,
                             completion_tokens: ct,
                             finish,
                         });
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = job.tx.blocking_send(StreamMsg::Err(format!("{e}")));
+                    }
+                    Err(_) => {
+                        let _ = job.tx.blocking_send(StreamMsg::Err("engine panicked mid-generation".to_string()));
+                        let _ = job.tx.blocking_send(StreamMsg::End);
+                        driver_health.set_phase(EnginePhase::Failed(
+                            "engine panicked during generation — restart the server".into(),
+                        ));
+                        return;
                     }
                 }
                 let _ = job.tx.blocking_send(StreamMsg::End);
+                driver_health.tick();
             }
+            // The job channel never closes in practice (the server struct
+            // holds the sender for the process lifetime), but if it ever
+            // does, the port must not outlive us looking healthy.
+            driver_health.set_phase(EnginePhase::Failed("driver thread exited".into()));
         })
         .context("spawning qwen4exp driver thread")?;
 
@@ -4033,9 +4289,14 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
         template: template.to_string(),
         job_tx,
         model_id: model_id_from_path(path),
+        health,
     });
     let app = axum::Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/live", get(live_q4))
+        .route("/ready", get(ready_q4))
+        // Compatibility alias: existing pollers keep working, but the answer
+        // is now the honest readiness evaluation rather than a static "ok".
+        .route("/health", get(ready_q4))
         .route("/v1/models", get(models_q4))
         .route("/v1/chat/completions", post(q4_chat_completions))
         .route("/v1/completions", post(q4_completions))
@@ -4045,7 +4306,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] onyxine serving qwen4exp on http://{addr} (serialized single session, prefix reuse)");
+    println!("[+] onyxine serving qwen4exp on http://{addr} (serialized single session, prefix reuse; /live + /ready honest)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -5095,3 +5356,54 @@ fn stream_completion(
     axum::response::sse::Sse::new(stream).into_response()
 }
 
+#[cfg(test)]
+mod t501_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_matrix_is_honest() {
+        let (code, body) = readiness_response(&EnginePhase::Loading, false, "m");
+        assert_eq!(code, 503);
+        assert_eq!(body["status"], "loading");
+
+        let (code, body) = readiness_response(&EnginePhase::Ready, true, "m");
+        assert_eq!(code, 200);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["model"], "m");
+
+        // Wedged driver: phase says Ready but heartbeat is stale — the
+        // static-"ok" failure mode T5-01 exists to kill.
+        let (code, body) = readiness_response(&EnginePhase::Ready, false, "m");
+        assert_eq!(code, 503);
+        assert_eq!(body["status"], "error");
+        assert!(body["error"].as_str().unwrap().contains("stale"));
+
+        let (code, body) = readiness_response(&EnginePhase::Failed("boom".into()), true, "m");
+        assert_eq!(code, 503);
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["error"], "boom");
+    }
+
+    #[test]
+    fn health_phase_transitions_and_freshness() {
+        let h = ServerHealth::new();
+        assert_eq!(h.phase(), EnginePhase::Loading);
+        assert!(!h.ready_now(&h.phase()), "loading is never ready");
+
+        h.set_phase(EnginePhase::Ready);
+        assert_eq!(h.phase(), EnginePhase::Ready);
+        assert!(h.ready_now(&h.phase()), "fresh ready passes");
+
+        // Backdate the heartbeat beyond the staleness bound: wedged.
+        let stale = now_unix_ms().saturating_sub(ServerHealth::STALE_MS + 5_000);
+        h.last_tick_unix_ms.store(stale, std::sync::atomic::Ordering::Relaxed);
+        assert!(!h.ready_now(&h.phase()), "stale heartbeat must not read ready");
+
+        // A tick restores freshness without a phase change.
+        h.tick();
+        assert!(h.ready_now(&h.phase()));
+
+        h.set_phase(EnginePhase::Failed("driver died".into()));
+        assert!(!h.ready_now(&h.phase()), "failed is never ready");
+    }
+}
