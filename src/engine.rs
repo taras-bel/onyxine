@@ -13,6 +13,13 @@ use std::time::Instant;
 
 /// Stack buffer bound for int8 KV dequantization in the attention hot loop.
 const MAX_HEAD_DIM: usize = 512;
+/// Upper bound on prefill token-rows sharing one mixed step (T5-03): the
+/// block-table device buffer is worst-case sized against this, and the
+/// continuous scheduler clamps its chunk so decode rows + chunk never
+/// exceed the budget. 1024 covers every sane CONT_PREFILL_CHUNK override;
+/// larger chunks are clamped, never silently overflowing the upload.
+pub const MIXED_PREFILL_ROW_BUDGET: usize = 1024;
+
 
 /// Paged KV block size: positions are grouped into blocks of `KV_BLOCK`
 /// tokens, and a sequence maps logical blocks to physical blocks of the
@@ -261,7 +268,16 @@ impl FwdState {
             kscr: alloc(ctx * cfg.n_head_kv * hd)?,
             vscr: alloc(ctx * cfg.n_head_kv * hd)?,
             pos_multi: alloc(ctx + slots + 64)?,
-            tbl_multi: alloc((slots + 1) * max_blocks)?,
+            // Mixed-batch block tables pad every TOKEN-row to the full table
+            // stride, so the buffer must cover rows, not sequences: decode
+            // rows (≤ slots) plus a prefill chunk in the same step. The old
+            // (slots + 1) sizing overflowed into "block table upload failed"
+            // the first time a long chunked prefill shared a step with a
+            // decoding sequence — the round-robin prefill pick (T5-03) merely
+            // exposed a shape production would have hit on its own. Graph
+            // capture pins this buffer's address, so it cannot grow on demand
+            // and must be worst-case up front; ~1 MiB even at ctx 4096.
+            tbl_multi: alloc((slots + MIXED_PREFILL_ROW_BUDGET + 1) * max_blocks)?,
             table_dev,
             logit_x: alloc(cap_l * cfg.n_embd)?,
             logit_y: alloc(cap_l * ((cfg.vocab + 127) & !127))?,

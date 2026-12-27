@@ -101,6 +101,12 @@ pub struct ContEngine {
     pending: VecDeque<ContRequest>,
     /// Max prompt tokens forwarded per step (chunked prefill).
     prefill_chunk: usize,
+    /// Round-robin cursor over prefilling rows (T5-03): without it the
+    /// earliest-queued long prompt owns every step until it finishes, and a
+    /// short prompt queued behind it waits out the whole prefill — HoL
+    /// blocking in its purest form. The cursor rotates the pick so each
+    /// prefilling sequence gets one chunk per round.
+    prefill_rr: usize,
     pub stats: ContStats,
 }
 
@@ -118,6 +124,7 @@ impl ContEngine {
             .ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).max(1);
         Self {
             engine,
+            prefill_rr: 0,
             active: Vec::new(),
             pending: VecDeque::new(),
             prefill_chunk,
@@ -282,6 +289,27 @@ impl ContEngine {
     /// One step: every active decoding sequence forwards its pending token,
     /// and at most one prefilling sequence advances by one prompt chunk. All
     /// of it is a single mixed `forward_mixed` batch.
+    /// Round-robin prefill pick (T5-03): scan from the rotation cursor so
+    /// successive steps hand chunks to successive prefilling rows instead of
+    /// draining the earliest long prompt completely first. Exactness does not
+    /// matter — indices shift as rows finish — only that no single prompt
+    /// can monopolize the prefill lane while others wait.
+    fn pick_prefill(&self) -> Option<usize> {
+        let n = self.active.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.prefill_rr % n;
+        for off in 0..n {
+            let i = (start + off) % n;
+            let a = &self.active[i];
+            if a.prompt_cursor < a.prompt_tokens {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     fn run_step(&mut self) -> Result<()> {
         let t0 = Instant::now();
         // Pre-pass: cancellations, full contexts, and growing block tables
@@ -301,12 +329,9 @@ impl ContEngine {
             if prefilling {
                 // Reservation deferred until after participant selection
                 // (A04): growing every waiting prefill here evicted useful
-                // cached prefixes for rows that do not run this step.
-                if prefill_idx.is_none() {
-                    prefill_idx = Some(i);
-                    let a = &self.active[i];
-                    chunk_len = (a.prompt_tokens - a.prompt_cursor).min(self.prefill_chunk);
-                }
+                // cached prefixes for rows that do not run this step. The
+                // pick itself happens once, after the scan — round-robin
+                // across all prefilling rows rather than first-found.
             } else if self.active[i].feed.is_some() {
                 let a = &mut self.active[i];
                 if a.kv.len >= self.engine.ctx {
@@ -331,15 +356,24 @@ impl ContEngine {
                     self.active.push(a);
                 }
             }
-            // Indices shifted after filtering; recompute the prefilling pick.
-            prefill_idx = None;
-            chunk_len = 0;
-            if let Some((i, a)) = self.active.iter().enumerate().find(|(_, a)| {
-                a.prompt_cursor < a.prompt_tokens
-            }) {
-                prefill_idx = Some(i);
-                chunk_len = (a.prompt_tokens - a.prompt_cursor).min(self.prefill_chunk);
-            }
+        }
+        // One rotated pick per step: the cursor moves past the chosen row so
+        // the next step offers the prefill lane to the next waiting prompt.
+        prefill_idx = self.pick_prefill();
+        chunk_len = 0;
+        if let Some(i) = prefill_idx {
+            let a = &self.active[i];
+            // Clamp the chunk to the engine's mixed-row budget (T5-03): the
+            // device block-table buffer is sized for slots decode rows plus
+            // MIXED_PREFILL_ROW_BUDGET prefill rows — exceeding it failed the
+            // upload and, through the shared-fate step error, every request
+            // in the batch. Reservation uses the full slot count because the
+            // decode rows are only known at batch-build time.
+            let row_cap = crate::engine::MIXED_PREFILL_ROW_BUDGET;
+            chunk_len = (a.prompt_tokens - a.prompt_cursor)
+                .min(self.prefill_chunk)
+                .min(row_cap);
+            self.prefill_rr = i.wrapping_add(1);
         }
         // Atomic prefill reservation for the selected participant only.
         // grow_seq failure fails just this request; its partially grown table

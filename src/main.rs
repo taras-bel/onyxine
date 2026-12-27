@@ -3535,8 +3535,7 @@ struct Server {
     ctx: usize,
     /// In-flight requests and their prompt-token total (A11): bounded so
     /// memory cannot grow without limit no matter how fast clients submit.
-    inflight_reqs: std::sync::atomic::AtomicUsize,
-    inflight_tokens: std::sync::atomic::AtomicUsize,
+    limiter: std::sync::Arc<InflightLimiter>,
 }
 
 type ServerState = std::sync::Arc<Server>;
@@ -3809,9 +3808,32 @@ async fn serve(
                     // real work flows, and an idle server ticks on the
                     // recv-path below only when a request arrives — idle
                     // freshness is carried by the Ready transition itself.
-                    if let Err(e) = cont.step() {
-                        eprintln!("[scheduler] step failed: {e}");
-                        cont.fail_all(&format!("{e}"));
+                    //
+                    // T5-03 failure discipline: the only Err path inside a
+                    // step is the batched forward itself — a shared-fate
+                    // operation whose failure leaves every participant's KV
+                    // in an unknown state — so one failure IS everyone's
+                    // failure. After it, the engine is presumed broken: the
+                    // phase goes Failed honestly instead of the server
+                    // accepting traffic it cannot serve, the loop exits, and
+                    // the dropped channel makes new submissions fail fast in
+                    // their handlers rather than hang. No silent restart is
+                    // attempted: a half-initialized engine behind a live port
+                    // is exactly the zombie this whole phase exists to kill.
+                    // Panics get the same treatment through catch_unwind —
+                    // a dead scheduler thread must never leave the port
+                    // answering as if nothing happened.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cont.step()));
+                    let fatal: Option<String> = match outcome {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(e)) => Some(format!("{e}")),
+                        Err(_) => Some("scheduler panicked mid-step".to_string()),
+                    };
+                    if let Some(msg) = fatal {
+                        eprintln!("[scheduler] fatal: {msg}");
+                        cont.fail_all(&msg);
+                        sched_health.set_phase(EnginePhase::Failed(msg));
+                        return;
                     }
                     sched_health.tick();
                 } else {
@@ -3840,12 +3862,11 @@ async fn serve(
         model,
         tx,
         health,
+        limiter: std::sync::Arc::new(InflightLimiter::from_env()),
         template: template.to_string(),
         model_id: model_id_from_path(path),
         util_cap,
         ctx,
-        inflight_reqs: std::sync::atomic::AtomicUsize::new(0),
-        inflight_tokens: std::sync::atomic::AtomicUsize::new(0),
     });
     let app = secured_app(
         state,
@@ -4006,6 +4027,40 @@ struct Q4Job {
     tx: tokio::sync::mpsc::Sender<StreamMsg>,
 }
 
+// ---- T5-03: stalled-client isolation -------------------------------------
+//
+// The driver thread is a shared resource: one TCP connection whose owner
+// stopped reading must never park it, or every queued request wedges behind
+// a dead client. blocking_send had exactly that failure mode — a bounded
+// 128-message channel plus an infinite block equals one stalled client
+// freezing the whole server while heartbeats honestly reported the wedge.
+//
+// job_send gives a stalled pipe a bounded grace budget (5 s in 50 ms
+// slices — generous for receiver-scheduling hiccups, short enough that
+// queued work barely notices) and then abandons the stream: the sink
+// returning false stops generation, capacity frees, the client sees their
+// connection end. Terminal frames get a single try — if the channel is
+// already full the stream is broken beyond repair anyway.
+fn job_send(tx: &tokio::sync::mpsc::Sender<StreamMsg>, msg: StreamMsg) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    let mut msg = msg;
+    for _ in 0..100 {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(TrySendError::Closed(_)) => return false,
+        }
+    }
+    false
+}
+
+fn job_send_terminal(tx: &tokio::sync::mpsc::Sender<StreamMsg>, msg: StreamMsg) {
+    let _ = tx.try_send(msg);
+}
+
 // ---- T5-01: honest server state machine ----------------------------------
 //
 // Every serve_* binary shares one discipline: the HTTP port answers /live
@@ -4140,6 +4195,9 @@ struct Q4Server {
     model_id: String,
     /// T5-01 honest-state handle shared with the driver thread.
     health: ServerHealth,
+    /// T5-03 admission control — the queue is no longer a memory leak with
+    /// a channel shape: over-limit floods get an honest 429 + Retry-After.
+    limiter: std::sync::Arc<InflightLimiter>,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -4234,7 +4292,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     m5_drive(&w, &dtok, &mut ctx, &job.ids, &job.params, |bytes| {
                         tick.tick();
-                        job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
+                        job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
                     })
                 }));
                 dev = ctx.dev.take();
@@ -4242,21 +4300,21 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                 drop(ctx);
                 match r {
                     Ok(Ok((pt, ct, finish))) => {
-                        let _ = job.tx.blocking_send(StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
+                        job_send_terminal(&job.tx, StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
                     }
                     Ok(Err(e)) => {
-                        let _ = job.tx.blocking_send(StreamMsg::Err(format!("{e}")));
+                        job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
                     }
                     Err(_) => {
-                        let _ = job.tx.blocking_send(StreamMsg::Err("engine panicked mid-generation".to_string()));
-                        let _ = job.tx.blocking_send(StreamMsg::End);
+                        job_send_terminal(&job.tx, StreamMsg::Err("engine panicked mid-generation".to_string()));
+                        job_send_terminal(&job.tx, StreamMsg::End);
                         driver_health.set_phase(EnginePhase::Failed(
                             "engine panicked during generation — restart the server".into(),
                         ));
                         return;
                     }
                 }
-                let _ = job.tx.blocking_send(StreamMsg::End);
+                job_send_terminal(&job.tx, StreamMsg::End);
                 driver_health.tick();
             }
             driver_health.set_phase(EnginePhase::Failed("driver thread exited".into()));
@@ -4270,6 +4328,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         job_tx,
         model_id: model_id_from_path(path),
         health,
+        limiter: std::sync::Arc::new(InflightLimiter::from_env()),
     });
     let app = secured_app(
         state,
@@ -4507,30 +4566,26 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, |bytes| {
                         tick.tick();
-                        job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
+                        job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
                     })
                 }));
                 match r {
                     Ok(Ok((pt, ct, finish))) => {
-                        let _ = job.tx.blocking_send(StreamMsg::Done {
-                            prompt_tokens: pt,
-                            completion_tokens: ct,
-                            finish,
-                        });
+                        job_send_terminal(&job.tx, StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
                     }
                     Ok(Err(e)) => {
-                        let _ = job.tx.blocking_send(StreamMsg::Err(format!("{e}")));
+                        job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
                     }
                     Err(_) => {
-                        let _ = job.tx.blocking_send(StreamMsg::Err("engine panicked mid-generation".to_string()));
-                        let _ = job.tx.blocking_send(StreamMsg::End);
+                        job_send_terminal(&job.tx, StreamMsg::Err("engine panicked mid-generation".to_string()));
+                        job_send_terminal(&job.tx, StreamMsg::End);
                         driver_health.set_phase(EnginePhase::Failed(
                             "engine panicked during generation — restart the server".into(),
                         ));
                         return;
                     }
                 }
-                let _ = job.tx.blocking_send(StreamMsg::End);
+                job_send_terminal(&job.tx, StreamMsg::End);
                 driver_health.tick();
             }
             // The job channel never closes in practice (the server struct
@@ -4547,6 +4602,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         job_tx,
         model_id: model_id_from_path(path),
         health,
+        limiter: std::sync::Arc::new(InflightLimiter::from_env()),
     });
     let app = secured_app(
         state,
@@ -4910,6 +4966,13 @@ async fn q4_run_request(
         Ok(v) => v,
         Err(e) => return error_json(&format!("tokenize: {e}")).into_response(),
     };
+    // T5-03: admission before queueing. The permit's Drop is the release —
+    // stream end, client disconnect and every error return all free the
+    // budget, with no terminal-event wiring to forget.
+    let permit = match state.limiter.admit(ids.len()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     // Queue the job; concurrent requests serialize inside the channel in
     // arrival order. 128 chunks of backlog is minutes of generated text —
     // a client slower than that has effectively disconnected anyway.
@@ -4918,6 +4981,7 @@ async fn q4_run_request(
         return error_json("generation failed: driver thread is not running").into_response();
     }
     if !stream {
+        let _permit = permit;
         let mut rx = rx;
         let mut text = String::new();
         let mut usage = (0usize, 0usize);
@@ -4963,6 +5027,9 @@ async fn q4_run_request(
     // Streaming: the driver already emits exactly the message sequence the
     // SSE mapping needs — forward the channel verbatim.
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
+        // The reservation lives exactly as long as this stream: SSE end or
+        // a disconnected client dropping the response both release it here.
+        let _permit_alive = &permit;
         let event = match msg {
             StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
             StreamMsg::Done { finish, prompt_tokens, completion_tokens } => {
@@ -5155,37 +5222,103 @@ fn unique_id(prefix: &str) -> String {
 /// configured budget — a fast client cannot grow memory without bound.
 /// On success the caller owns the reservation and must release exactly the
 /// same token count at termination (wired into the ContRequest sink).
-fn admit_request(state: &Server, prompt_tokens: usize) -> Option<axum::response::Response> {
-    use std::sync::atomic::Ordering;
-    use axum::response::IntoResponse;
-    let max_reqs: usize = onyxine::envcfg::var("MAX_INFLIGHT_REQS")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    let max_tokens: usize = onyxine::envcfg::var("MAX_INFLIGHT_TOKENS")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(262144);
-    let reqs = state.inflight_reqs.fetch_add(1, Ordering::Relaxed) + 1;
-    let toks = state.inflight_tokens.fetch_add(prompt_tokens, Ordering::Relaxed) + prompt_tokens;
-    if reqs > max_reqs || toks > max_tokens {
-        state.inflight_reqs.fetch_sub(1, Ordering::Relaxed);
-        state.inflight_tokens.fetch_sub(prompt_tokens, Ordering::Relaxed);
-        let body = serde_json::json!({
-            "error": {
-                "message": format!("server busy: {reqs} requests / {toks} prompt tokens in flight, retry shortly"),
-                "type": "rate_limit_exceeded"
-            }
-        });
-        let mut resp = (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();
-        resp.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("1"));
-        return Some(resp);
+// T5-03: one limiter discipline shared by every serve_* — cont batching and
+// the serialized Q4/mistral5 drivers alike. Before this the Q4 path queued
+// through an unbounded mpsc with no admission control at all: a client flood
+// grew memory unboundedly and every request behind it waited forever with no
+// honest 429 in sight.
+struct InflightLimiter {
+    reqs: std::sync::atomic::AtomicUsize,
+    tokens: std::sync::atomic::AtomicUsize,
+    max_reqs: usize,
+    max_tokens: usize,
+}
+
+impl InflightLimiter {
+    fn from_env() -> Self {
+        Self {
+            reqs: std::sync::atomic::AtomicUsize::new(0),
+            tokens: std::sync::atomic::AtomicUsize::new(0),
+            max_reqs: onyxine::envcfg::var("MAX_INFLIGHT_REQS")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+            max_tokens: onyxine::envcfg::var("MAX_INFLIGHT_TOKENS")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(262144),
+        }
     }
-    None
+
+    /// Reserve budget or produce the 429 — same shape on every server:
+    /// Retry-After plus the OpenAI rate-limit error envelope.
+    fn admit(self: &std::sync::Arc<Self>, prompt_tokens: usize) -> Result<InflightPermit, axum::response::Response> {
+        self.admit_detached(prompt_tokens)?;
+        Ok(InflightPermit { limiter: self.clone(), tokens: prompt_tokens })
+    }
+}
+
+impl InflightLimiter {
+    /// Reservation without the RAII guard, for the cont scheduler whose
+    /// release happens inside the per-request sink far from the handler.
+    /// Every caller must pair this with release_detached on every terminal
+    /// path — the Q4/mistral5 paths use the guard instead, which cannot leak.
+    fn admit_detached(self: &std::sync::Arc<Self>, prompt_tokens: usize) -> Result<(), axum::response::Response> {
+        use std::sync::atomic::Ordering;
+        use axum::response::IntoResponse;
+        let reqs = self.reqs.fetch_add(1, Ordering::Relaxed) + 1;
+        let toks = self.tokens.fetch_add(prompt_tokens, Ordering::Relaxed) + prompt_tokens;
+        if reqs > self.max_reqs || toks > self.max_tokens {
+            self.reqs.fetch_sub(1, Ordering::Relaxed);
+            self.tokens.fetch_sub(prompt_tokens, Ordering::Relaxed);
+            let body = serde_json::json!({
+                "error": {
+                    "message": format!("server busy: {reqs} requests / {toks} prompt tokens in flight, retry shortly"),
+                    "type": "rate_limit_exceeded",
+                    "code": "queue_full"
+                }
+            });
+            let mut resp = (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();
+            resp.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("1"));
+            return Err(resp);
+        }
+        Ok(())
+    }
+
+    fn release_detached(&self, prompt_tokens: usize) {
+        use std::sync::atomic::Ordering;
+        self.reqs.fetch_sub(1, Ordering::Relaxed);
+        self.tokens.fetch_sub(prompt_tokens, Ordering::Relaxed);
+    }
+}
+
+/// RAII half of the reservation: however the request dies — stream finished,
+/// client disconnected mid-flight, handler errored — the budget comes back.
+/// Before this, release was wired by hand at terminal events and every missed
+/// path was a permanent leak of queue capacity.
+struct InflightPermit {
+    limiter: std::sync::Arc<InflightLimiter>,
+    tokens: usize,
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.limiter.reqs.fetch_sub(1, Ordering::Relaxed);
+        self.limiter.tokens.fetch_sub(self.tokens, Ordering::Relaxed);
+    }
+}
+
+fn admit_request(state: &Server, prompt_tokens: usize) -> Option<axum::response::Response> {
+    // Compatibility wrapper for the cont path's terminal-event accounting:
+    // the reservation is intentionally detached from the permit here because
+    // release happens inside the ContRequest sink, not the handler scope.
+    match state.limiter.clone().admit_detached(prompt_tokens) {
+        Ok(()) => None,
+        Err(resp) => Some(resp),
+    }
 }
 
 /// Account one terminated request (A11). Wired into the ContRequest sink so
 /// every terminal event — finish, error, cancel — releases the budget.
 fn release_request(state: &Server, prompt_tokens: usize) {
-    use std::sync::atomic::Ordering;
-    state.inflight_reqs.fetch_sub(1, Ordering::Relaxed);
-    state.inflight_tokens.fetch_sub(prompt_tokens, Ordering::Relaxed);
+    state.limiter.release_detached(prompt_tokens);
 }
 
 /// Shared handler prelude: tokenize, enforce the context limit as a client
@@ -5763,5 +5896,38 @@ mod t502_tests {
             let rsp = tower::ServiceExt::oneshot(app.clone(), mk(host)).await.unwrap();
             assert_eq!(rsp.status(), want, "host {host:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod t503_tests {
+    use super::*;
+
+    #[test]
+    fn limiter_rejects_over_budget_and_permit_drop_releases() {
+        let lim = std::sync::Arc::new(InflightLimiter {
+            reqs: std::sync::atomic::AtomicUsize::new(0),
+            tokens: std::sync::atomic::AtomicUsize::new(0),
+            max_reqs: 2,
+            max_tokens: 100,
+        });
+        let p1 = lim.clone().admit(40).expect("first fits");
+        let p2 = lim.clone().admit(40).expect("second fits");
+        // third request breaks the request cap even with tiny token count
+        let err = match lim.clone().admit(1) {
+            Ok(_) => panic!("req cap must reject the third request"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.headers().get("retry-after").unwrap(), "1");
+        drop(p1);
+        // one slot freed — fits again
+        let _p3 = lim.clone().admit(1).expect("slot freed by drop");
+        // token cap: 40+1 in flight, 60 more tokens overflows 100
+        assert!(lim.clone().admit(60).is_err(), "token cap");
+        drop(p2);
+        drop(_p3);
+        assert_eq!(lim.reqs.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(lim.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
