@@ -66,7 +66,7 @@ CLI usage:
 
 ```
 onyxine generate --model model.gguf -p "The capital of France is" -n 100
-onyxine serve --model model.gguf --port 8080     # OpenAI-compatible API
+onyxine serve --model model.gguf                  # OpenAI-compatible API (default port 8489)
 onyxine memory-plan --model model.gguf           # memory preflight report
 ```
 
