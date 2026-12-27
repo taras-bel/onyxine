@@ -291,6 +291,11 @@ enum Cmd {
         /// Duty-cycle cap for device load (0..1, e.g. 0.85); 1 = full speed
         #[arg(long = "util-cap", default_value_t = 1.0)]
         util_cap: f32,
+        /// Keep generating after the HTTP client disconnects instead of
+        /// cancelling at the next prefill/decode checkpoint. Default false:
+        /// a closed tab must not burn minutes of GPU for nobody (T5-06).
+        #[arg(long = "continue-on-disconnect", default_value_t = false)]
+        continue_on_disconnect: bool,
     },
     /// Read-only memory preflight: weights, KV pool and workspace estimates
     /// from GGUF metadata (no tensor payload is read, nothing is allocated)
@@ -748,6 +753,7 @@ fn main() -> Result<()> {
             threads,
             parallel,
             chat_template,
+            continue_on_disconnect,
             device,
             gpu_share,
             vram_share,
@@ -759,6 +765,7 @@ fn main() -> Result<()> {
                 api_key,
                 cors_origins,
                 max_body_mb,
+                continue_on_disconnect,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -3565,6 +3572,10 @@ struct ServeSecurity {
     api_key: Option<String>,
     cors_origins: Vec<String>,
     max_body_mb: usize,
+    /// T5-06: keep generating after client disconnect. Not strictly a
+    /// security knob, but this struct is the serve-options bag every one of
+    /// the three server stacks already threads through.
+    continue_on_disconnect: bool,
 }
 
 impl ServeSecurity {
@@ -4198,6 +4209,9 @@ struct Q4Server {
     /// T5-03 admission control — the queue is no longer a memory leak with
     /// a channel shape: over-limit floods get an honest 429 + Retry-After.
     limiter: std::sync::Arc<InflightLimiter>,
+    /// T5-06 disconnect policy: false = cancel generation at the next
+    /// prefill/decode checkpoint when the client goes away.
+    continue_on_disconnect: bool,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -4332,6 +4346,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         model_id: model_id_from_path(path),
         health,
         limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+        continue_on_disconnect: sec.continue_on_disconnect,
     });
     let app = secured_app(
         state,
@@ -4578,9 +4593,23 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                         job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct, cached_tokens: cached });
                     }
                     Ok(Err(e)) => {
+                        // T5-06 consistency rule: any error or cancellation
+                        // mid-drive leaves processed/text_form/GDN state in
+                        // no coherent relation to the real KV — the next
+                        // request must meet a pristine session, not a half-
+                        // consumed one. Cancel resets inside q4_drive already;
+                        // every other error path resets here.
+                        sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
+                        sess.processed.clear();
+                        sess.text_form.clear();
+                        sess.ckpt = None;
                         job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
                     }
                     Err(_) => {
+                        sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
+                        sess.processed.clear();
+                        sess.text_form.clear();
+                        sess.ckpt = None;
                         job_send_terminal(&job.tx, StreamMsg::Err("engine panicked mid-generation".to_string()));
                         job_send_terminal(&job.tx, StreamMsg::End);
                         driver_health.set_phase(EnginePhase::Failed(
@@ -4607,6 +4636,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         model_id: model_id_from_path(path),
         health,
         limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+        continue_on_disconnect: sec.continue_on_disconnect,
     });
     let app = secured_app(
         state,
@@ -4849,9 +4879,32 @@ fn q4_drive(
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
         .clamp(1, 4); // hc_upmix_win register cap: npos <= 4
+    // T5-06: a disconnected client must not burn minutes of prefill for
+    // nobody — the cancel flag rides GenParams and is polled at every
+    // window chunk / every 64 sequential tokens, never mid-window where a
+    // weight-cell write could be half-applied.
+    let cancelled = |sess: &mut Q4Session| -> bool {
+        let hit = params
+            .cancel
+            .as_ref()
+            .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false);
+        if hit {
+            // Cancel mid-prefill leaves text_form/ckpt/GDN bookkeeping in
+            // no coherent state — the only honest session is a fresh one.
+            sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
+            sess.processed.clear();
+            sess.text_form.clear();
+            sess.ckpt = None;
+        }
+        hit
+    };
     if winpf && nprefill > 1 {
         let mut it = prefill_ids.as_slice();
         while !it.is_empty() {
+            if cancelled(sess) {
+                anyhow::bail!("cancelled: client disconnected during prefill");
+            }
             let n = it.len().min(win_n);
             let (head, tail) = it.split_at(n);
             let batch = eng.forward_win(&mut sess.st, head)?;
@@ -4865,6 +4918,9 @@ fn q4_drive(
         }
     } else {
         for &t in &prefill_ids {
+            if pf % 64 == 0 && cancelled(sess) {
+                anyhow::bail!("cancelled: client disconnected during prefill");
+            }
             logits = eng.forward(&mut sess.st, t)?;
             sess.processed.push(t);
             pf += 1;
@@ -4898,6 +4954,9 @@ fn q4_drive(
     let mut finish = "length";
 
     for _ in 0..params.max_tokens {
+        if generated % 16 == 0 && cancelled(sess) {
+            anyhow::bail!("cancelled: client disconnected during decode");
+        }
         let next = if params.temperature <= 0.0 {
             onyxine::sample::greedy(&logits, params, &recent)
         } else {
@@ -4971,6 +5030,15 @@ async fn q4_run_request(
         Ok(v) => v,
         Err(e) => return error_json(&format!("tokenize: {e}")),
     };
+    // T5-06: the disconnect signal. GenParams.cancel rides into the driver
+    // with the job; the guards below set it when the response future or the
+    // SSE stream dies, which is how hyper reports a closed connection mid-
+    // generation. --continue-on-disconnect opts out for background runs.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut params = params;
+    if !state.continue_on_disconnect {
+        params.cancel = Some(cancel.clone());
+    }
     // T5-03: admission before queueing. The permit's Drop is the release —
     // stream end, client disconnect and every error return all free the
     // budget, with no terminal-event wiring to forget.
@@ -4987,6 +5055,9 @@ async fn q4_run_request(
     }
     if !stream {
         let _permit = permit;
+        // Fires either way — but after normal completion the job is done,
+        // so the flag is a no-op then; mid-await it is the cancellation.
+        let _cancel_guard = CancelOnDrop(cancel.clone());
         let mut rx = rx;
         let mut text = String::new();
         let mut usage = (0usize, 0usize, 0usize);
@@ -5041,11 +5112,16 @@ async fn q4_run_request(
     // Mid-stream failure means the stream ENDS at the error frame — the
     // trailing End must not become a fake [DONE], or clients read a crashed
     // generation as a completed one (T5-05).
+    // The cancel guard is a closure CAPTURE, not a per-message local: it
+    // must die with the stream itself (client gone or stream consumed),
+    // or every chunk would set the flag on its own drop.
+    let cancel_guard = CancelOnDrop(cancel.clone());
     let mut stream_failed = false;
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
         // The reservation lives exactly as long as this stream: SSE end or
         // a disconnected client dropping the response both release it here.
         let _permit_alive = &permit;
+        let _cancel_alive = &cancel_guard;
         // T5-05 wire contract: one OpenAI-shaped envelope per chunk — same
         // id/created/model across the whole response — the finish chunk
         // separate from the usage chunk, and usage only when requested.
