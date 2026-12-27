@@ -3852,17 +3852,29 @@ impl ServerHealth {
             .store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Heartbeat freshness bound. A long prefill produces no tokens for
-    /// tens of seconds on disk-bound loads; streaming tokens tick far more
-    /// often. 90 s separates a genuinely wedged driver thread (no tick at
-    /// all — the panic path sets Failed explicitly) from a slow-but-alive
-    /// prefill without false positives.
-    const STALE_MS: u64 = 90_000;
+    /// Heartbeat freshness bound. Ticks happen per streamed token and per
+    /// job transition — but NOT inside the engine's blocking prefill call,
+    /// which is opaque to the driver thread. At the measured server prefill
+    /// rate (~100 tok/s disk-bound) a 30k-token prompt legitimately occupies
+    /// ~300 s, so the default covers realistic prefill rather than false-
+    /// wedging on it; `ONYXINE_READY_STALE_MS` tightens it for operators
+    /// whose workloads are small and who prefer faster wedge detection.
+    /// Honest limitation, documented rather than hidden: a driver wedged
+    /// *inside* one prefill call is indistinguishable from a slow one until
+    /// the bound expires — detecting that needs intra-engine progress
+    /// reporting, which is engine surgery outside T5-01's scope. The panic
+    /// path is unaffected: catch_unwind sets Failed immediately regardless.
+    fn stale_ms() -> u64 {
+        onyxine::envcfg::var("READY_STALE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300_000)
+    }
 
     fn ready_now(&self, phase: &EnginePhase) -> bool {
         *phase == EnginePhase::Ready
             && now_unix_ms().saturating_sub(self.last_tick_unix_ms.load(std::sync::atomic::Ordering::Relaxed))
-                < Self::STALE_MS
+                < Self::stale_ms()
     }
 }
 
@@ -3980,7 +3992,15 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
             let mut exgpu = equipped.exgpu;
             driver_health.set_phase(EnginePhase::Ready);
             eprintln!("[mistral5-server] driver ready");
-            while let Ok(job) = job_rx.recv() {
+            loop {
+                let job = match job_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                    Ok(j) => j,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        driver_health.tick();
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 // fresh host state per job; equipment migrates in and back out
                 let mut ctx = M5Ctx::new(cfg.clone());
                 ctx.dev = dev.take();
@@ -4241,7 +4261,19 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
             eprintln!("[qwen4exp-server] driver ready");
             let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
             let dtok = Tokenizer::from_gguf(&gg2).expect("driver tokenizer");
-            while let Ok(job) = job_rx.recv() {
+            loop {
+                // Idle aliveness proof, same contract as the cont scheduler:
+                // a quiet server must heartbeat or it reads as wedged after
+                // the staleness bound — caught live: fresh server went 503
+                // "heartbeat stale" 90 s after finishing the weight load.
+                let job = match job_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                    Ok(j) => j,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        driver_health.tick();
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 // The heartbeat ticks per streamed token: a driver deep in a
                 // 60-second prefill is alive, one that stopped ticking mid-
                 // stream is not. Panic containment: one poisoned job must not
@@ -5395,7 +5427,7 @@ mod t501_tests {
         assert!(h.ready_now(&h.phase()), "fresh ready passes");
 
         // Backdate the heartbeat beyond the staleness bound: wedged.
-        let stale = now_unix_ms().saturating_sub(ServerHealth::STALE_MS + 5_000);
+        let stale = now_unix_ms().saturating_sub(ServerHealth::stale_ms() + 5_000);
         h.last_tick_unix_ms.store(stale, std::sync::atomic::Ordering::Relaxed);
         assert!(!h.ready_now(&h.phase()), "stale heartbeat must not read ready");
 
