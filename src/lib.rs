@@ -33,6 +33,7 @@ pub mod reffwd;
 pub mod sample;
 pub mod simd;
 pub mod slice;
+pub mod test_util;
 pub mod tier;
 pub mod tiled;
 pub mod tokenizer;

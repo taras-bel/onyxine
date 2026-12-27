@@ -554,7 +554,6 @@ mod tests {
     // GPU tests are serialized process-wide through the shared engine lock:
     // several 7B contexts in parallel exceed the 24 GB card, and parallel
     // env mutation (NO_PSK/NO_MMQ pins) would race mid-forward.
-    use crate::engine::tests::GPU_TEST_LOCK;
 
 
     /// Restore mutated process env at scope end: tests share one process, and
@@ -617,7 +616,7 @@ mod tests {
     /// running both sequentially, and must actually batch them.
     #[test]
     fn continuous_batch_graph_matches_eager() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -651,7 +650,7 @@ mod tests {
 
     #[test]
     fn continuous_batch_matches_sequential() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         // Prefill numerics must match the sibling test's integer path:
         // batched f16/cuBLAS prefill diverges from single-token decode at
         // fp tie-breaks, which is numerics noise, not batching error.
@@ -715,7 +714,7 @@ mod tests {
     /// batch, and every output must match its sequential greedy reference.
     #[test]
     fn decode_batch_wider_than_scap() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let _env = EnvGuard::set(&["ONYXINE_NO_PREFILL_F16", "ONYXINE_ATTN", "ONYXINE_ATTN_SCAP", "ONYXINE_NO_PSK", "ONYXINE_NO_MMQ"]);
         unsafe { std::env::set_var("ONYXINE_NO_PREFILL_F16", "1") };
         unsafe { std::env::set_var("ONYXINE_ATTN", "batch") };
@@ -901,7 +900,7 @@ mod tests {
     /// another request is decoding, and must match sequential generation.
     #[test]
     fn chunked_prefill_matches_sequential() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         // Exact text equality requires reduction-order alignment: split-K
         // decode attention and mmq tensor-core GEMM noise flips near-tie
         // greedy tokens (see batch_prefill tests).
@@ -976,7 +975,7 @@ mod tests {
     /// recomputing them, and produce identical output.
     #[test]
     fn prefix_cache_reuses_blocks_and_keeps_output() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -1012,7 +1011,7 @@ mod tests {
     /// A sequence that fills the context stops cleanly and frees its blocks.
     #[test]
     fn context_limit_finishes_and_frees_blocks() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -1045,7 +1044,7 @@ mod tests {
     /// A cancelled request ends without generating and returns its blocks.
     #[test]
     fn cancelled_request_frees_blocks() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };

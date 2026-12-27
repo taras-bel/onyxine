@@ -329,6 +329,12 @@ pub struct CompatReport {
     /// the speed axis. Informational only — never a blocker.
     pub first_cpu_gap: Option<String>,
     pub first_cuda_gap: Option<String>,
+    /// Informational notes that affect nothing: facts the user should see
+    /// (e.g. embedded MTP draft blocks changing the layer count meaning)
+    /// that are neither structural nor semantic defects. Never consulted
+    /// by `runnable()` — adding a note must be incapable of failing a model.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 impl CompatReport {

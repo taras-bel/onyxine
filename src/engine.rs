@@ -8922,13 +8922,6 @@ fn softmax(v: &mut [f32]) {
 pub(crate) mod tests {
     use super::*;
 
-    /// Process-wide GPU test serialization: gpu tests mutate process-global
-    /// env (ONYXINE_NO_PSK / NO_MMQ / NO_PREFILL_F16 ...) and tests run on
-    /// parallel threads, so an unsynchronized pair can restore env right in
-    /// the middle of the other test's forward pass. Every gpu-using test that
-    /// sets env must hold this lock for its whole body.
-    pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn batchv3_chain_dtype_selection() {
         use crate::quant::*;
@@ -8949,7 +8942,7 @@ pub(crate) mod tests {
     /// logit space. Skipped when the local 7B model is not present.
     #[test]
     fn batch_prefill_matches_sequential_logits() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         // f16 tensor-core prefill has ~1e-4 rounding per layer; compare the
         // exact integer batch path here (greedy text parity is checked by hand).
         // The batch machinery is bitwise-identical to the sequential path
@@ -9051,7 +9044,7 @@ pub(crate) mod tests {
     /// position, and never flips the greedy token.
     #[test]
     fn batch_prefill_noise_signature() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let saved_pf = crate::envcfg::var("NO_PREFILL_F16").ok();
         let saved_at = crate::envcfg::var("ATTN").ok();
         std::env::set_var("ONYXINE_NO_PREFILL_F16", "1");
@@ -9119,7 +9112,7 @@ pub(crate) mod tests {
     /// Setting the cancel flag from the token callback must stop generation.
     #[test]
     fn cancel_flag_stops_generation() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() {
             return;
@@ -9203,7 +9196,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn mixed_decode_timing_probe() {
-        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() { return; }
         let dev = crate::gpu::Device::parse("cuda").unwrap();

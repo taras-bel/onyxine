@@ -730,7 +730,18 @@ impl Cuda {
                     let _ = get_attr(&mut cc_minor, 76, 0); // cudaDevAttrComputeCapabilityMinor
                 }
             }
-            let budget = (free_bytes as f64 * vram_share.clamp(0.1, 0.99) as f64) as usize;
+            let mut budget = (free_bytes as f64 * vram_share.clamp(0.1, 0.99) as f64) as usize;
+            // T7-07: explicit test override — parallel test processes each
+            // sizing off their own free-VRAM observation is exactly how the
+            // 24 GB card gets collectively oversubscribed. The cap clamps
+            // the budget; it can only shrink, never grow the allocation.
+            if let Some(cap_mb) = crate::test_util::test_expert_cache_cap_mb() {
+                let cap = (cap_mb as usize).saturating_mul(1024 * 1024);
+                if budget > cap {
+                    eprintln!("[cuda] test expert-cache cap: {budget} -> {cap} bytes (ONYXINE_TEST_EXPERT_CACHE_MB={cap_mb})");
+                    budget = cap;
+                }
+            }
 
             // Driver API + PTX module (optional: needs nvcc at build time).
             let mut cu_launch = None;
@@ -8598,7 +8609,7 @@ mod tests {
         // ONYXINE_NO_PSK gates the wrapper under test, so a leaked pin from
         // a concurrently running engine test would fail the launch asserts
         // rather than the numerics. Serialize and sanitize.
-        let _gpu = crate::engine::tests::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = crate::test_util::acquire_gpu_test_guard();
         let saved_psk = crate::envcfg::var("NO_PSK").ok();
         unsafe { std::env::remove_var("ONYXINE_NO_PSK") };
         struct PskRestore(Option<String>);

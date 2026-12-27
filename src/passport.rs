@@ -847,6 +847,21 @@ pub fn cross_validate_gguf(
         };
         let recipe = crate::recipe::compile(&merged);
         let mut report = crate::recipe::validate(&recipe);
+        // T1-09: surface embedded MTP draft blocks as an informational note.
+        // NOT report.semantic — any entry there fails validation in model.rs
+        // and would brick every MTP-carrying GGUF. `notes` is the
+        // informational channel by design.
+        for (k, v) in merged.metadata.iter() {
+            if k.ends_with(".nextn_predict_layers") {
+                if let crate::gguf::MetaValue::U64(n) = v {
+                    if *n > 0 {
+                        report.notes.push(format!(
+                            "GGUF embeds {n} MTP draft block(s) — trunk layers exclude them, draft experts are not part of the trunk MoE cache"
+                        ));
+                    }
+                }
+            }
+        }
         if !variant.missing.is_empty() {
             report.structural.insert(
                 0,

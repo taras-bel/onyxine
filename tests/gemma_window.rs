@@ -51,6 +51,14 @@ fn sweep(device: &str) {
     // f16 precision, not a logic bug). Set before engine construction reads it.
     unsafe { std::env::set_var("ONYXINE_NO_PREFILL_F16", "1"); }
 
+    // T7-07: inter-process GPU serialization — integration test binaries run
+    // as separate processes and raced each other on the 24 GB card. The env
+    // pin above is process-local and safe; the allocations below are not.
+    let _gpu_guard = if device == "cuda" {
+        Some(onyxine::test_util::acquire_gpu_test_guard())
+    } else {
+        None
+    };
     let path = std::env::var("TH_WINDOW_MODEL").map(std::path::PathBuf::from).ok().or_else(gemma_model); let Some(path) = path else { return };
     let Ok(dev) = Device::parse(device) else { return };
     let Ok(model) = Model::open_device_shares(&path, dev, 1.0, 0.82) else { return };
