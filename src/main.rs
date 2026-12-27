@@ -4300,7 +4300,8 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                 drop(ctx);
                 match r {
                     Ok(Ok((pt, ct, finish))) => {
-                        job_send_terminal(&job.tx, StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
+                        job_send_terminal(&job.tx, StreamMsg::Finish(finish));
+                        job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct });
                     }
                     Ok(Err(e)) => {
                         job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
@@ -4571,7 +4572,8 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 }));
                 match r {
                     Ok(Ok((pt, ct, finish))) => {
-                        job_send_terminal(&job.tx, StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
+                        job_send_terminal(&job.tx, StreamMsg::Finish(finish));
+                        job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct });
                     }
                     Ok(Err(e)) => {
                         job_send_terminal(&job.tx, StreamMsg::Err(format!("{e}")));
@@ -4959,12 +4961,13 @@ async fn q4_run_request(
     model_id: String,
     chat: bool,
     stream: bool,
+    include_usage: bool,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
     let ids = match q4_encode(&state, &segments) {
         Ok(v) => v,
-        Err(e) => return error_json(&format!("tokenize: {e}")).into_response(),
+        Err(e) => return error_json(&format!("tokenize: {e}")),
     };
     // T5-03: admission before queueing. The permit's Drop is the release —
     // stream end, client disconnect and every error return all free the
@@ -4978,7 +4981,7 @@ async fn q4_run_request(
     // a client slower than that has effectively disconnected anyway.
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(128);
     if state.job_tx.send(Q4Job { ids, segments, params, tx }).is_err() {
-        return error_json("generation failed: driver thread is not running").into_response();
+        return error_driver_down("generation failed: driver thread is not running");
     }
     if !stream {
         let _permit = permit;
@@ -4989,11 +4992,13 @@ async fn q4_run_request(
         while let Some(msg) = rx.recv().await {
             match msg {
                 StreamMsg::Text(c) => text.push_str(&c),
-                StreamMsg::Done { prompt_tokens, completion_tokens, finish: f } => {
+                StreamMsg::Usage { prompt_tokens, completion_tokens } => {
                     usage = (prompt_tokens, completion_tokens);
+                }
+                StreamMsg::Finish(f) => {
                     finish = f;
                 }
-                StreamMsg::Err(e) => return error_json(&format!("generation failed: {e}")).into_response(),
+                StreamMsg::Err(e) => return error_json(&format!("generation failed: {e}")),
                 StreamMsg::End => break,
                 _ => {}
             }
@@ -5024,60 +5029,97 @@ async fn q4_run_request(
         };
         return axum::Json(body).into_response();
     }
+    // T5-05: every chunk carries the same id/created/model envelope as the
+    // non-stream object — clients correlate chunks to responses by them.
+    let chunk_id = unique_id("chatcmpl");
+    let chunk_created = now_secs();
+    let chunk_model = model_id.clone();
     // Streaming: the driver already emits exactly the message sequence the
     // SSE mapping needs — forward the channel verbatim.
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
+    // Mid-stream failure means the stream ENDS at the error frame — the
+    // trailing End must not become a fake [DONE], or clients read a crashed
+    // generation as a completed one (T5-05).
+    let mut stream_failed = false;
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
         // The reservation lives exactly as long as this stream: SSE end or
         // a disconnected client dropping the response both release it here.
         let _permit_alive = &permit;
-        let event = match msg {
-            StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
-            StreamMsg::Done { finish, prompt_tokens, completion_tokens } => {
-                // usage rides the finish chunk: clients scanning any chunk
-                // for `usage` find it, and the extra keys are tolerated by
-                // stricter readers — wire order stays deltas → finish → [DONE]
-                let usage = serde_json::json!({
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens
-                });
-                let payload = if chat {
-                    serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage})
+        // T5-05 wire contract: one OpenAI-shaped envelope per chunk — same
+        // id/created/model across the whole response — the finish chunk
+        // separate from the usage chunk, and usage only when requested.
+        let env = |choices: serde_json::Value, extra: serde_json::Value| {
+            let mut payload = serde_json::json!({
+                "id": chunk_id,
+                "object": if chat { "chat.completion.chunk" } else { "text_completion.chunk" },
+                "created": chunk_created,
+                "model": chunk_model,
+                "choices": choices,
+            });
+            if let (serde_json::Value::Object(ref mut map), serde_json::Value::Object(x)) = (&mut payload, extra) {
+                for (k, v) in x {
+                    map.insert(k, v);
+                }
+            }
+            payload.to_string()
+        };
+        let event: Option<axum::response::sse::Event> = match msg {
+            StreamMsg::End => {
+                if stream_failed {
+                    None
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}], "usage": usage})
-                };
-                axum::response::sse::Event::default().data(payload.to_string())
+                    Some(axum::response::sse::Event::default().data("[DONE]"))
+                }
             }
             StreamMsg::Finish(finish) => {
-                let payload = if chat {
-                    serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+                let choices = if chat {
+                    serde_json::json!([{"index": 0, "delta": {}, "finish_reason": finish}])
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                    serde_json::json!([{"index": 0, "text": "", "finish_reason": finish}])
                 };
-                axum::response::sse::Event::default().data(payload.to_string())
+                Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
+            }
+            StreamMsg::Usage { prompt_tokens, completion_tokens } => {
+                if include_usage {
+                    let usage = serde_json::json!({
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens
+                        }
+                    });
+                    Some(axum::response::sse::Event::default().data(env(serde_json::json!([]), usage)))
+                } else {
+                    // Strict OpenAI rule: no usage frames unless requested —
+                    // strict parsers depend on it.
+                    None
+                }
             }
             StreamMsg::Reasoning(chunk) => {
-                let payload = if chat {
-                    serde_json::json!({"choices": [{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}]})
+                let choices = if chat {
+                    serde_json::json!([{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}])
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": "", "reasoning_content": chunk, "finish_reason": null}]})
+                    serde_json::json!([{"index": 0, "text": "", "reasoning_content": chunk, "finish_reason": null}])
                 };
-                axum::response::sse::Event::default().data(payload.to_string())
+                Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
             }
             StreamMsg::Err(e) => {
+                // T5-05 mid-stream error discipline: no fake [DONE] after a
+                // failure — the error frame is the last thing the client
+                // sees, and the abrupt stream end is the honest signal.
+                stream_failed = true;
                 let payload = serde_json::json!({"error": {"message": e, "type": "internal_error"}});
-                axum::response::sse::Event::default().event("error").data(payload.to_string())
+                Some(axum::response::sse::Event::default().event("error").data(payload.to_string()))
             }
             StreamMsg::Text(chunk) => {
-                let payload = if chat {
-                    serde_json::json!({"choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]})
+                let choices = if chat {
+                    serde_json::json!([{"index": 0, "delta": {"content": chunk}, "finish_reason": null}])
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": chunk, "finish_reason": null}]})
+                    serde_json::json!([{"index": 0, "text": chunk, "finish_reason": null}])
                 };
-                axum::response::sse::Event::default().data(payload.to_string())
+                Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
             }
         };
-        Ok::<_, std::convert::Infallible>(event)
+        event.map(Ok::<_, std::convert::Infallible>)
     });
     // T5-02: comment keep-alives every 10 s — a long prefill or a quiet
     // stretch must not let proxies/clients idle-timeout the connection.
@@ -5106,7 +5148,12 @@ async fn q4_chat_completions(
         .unwrap_or(state.model_id.as_str())
         .to_string();
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, true, stream).await
+    let include_usage = body
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    q4_run_request(state, segments, params, model_id, true, stream, include_usage).await
 }
 
 async fn q4_completions(
@@ -5124,7 +5171,12 @@ async fn q4_completions(
         .unwrap_or(state.model_id.as_str())
         .to_string();
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, false, stream).await
+    let include_usage = body
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    q4_run_request(state, segments, params, model_id, false, stream, include_usage).await
 }
 
 async fn chat_completions(
@@ -5143,7 +5195,12 @@ async fn chat_completions(
         .unwrap_or(state.model_id.as_str())
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return stream_completion(state, segments, params, model_id, true);
+        let include_usage = body
+            .get("stream_options")
+            .and_then(|v| v.get("include_usage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        return stream_completion(state, segments, params, model_id, true, include_usage);
     }
     let ids = match prepare_ids(&state, &segments, params.max_tokens) {
         Ok(v) => v,
@@ -5163,7 +5220,7 @@ async fn chat_completions(
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
         }))
         .into_response(),
-        Err(e) => error_json(&format!("generation failed: {e}")).into_response(),
+        Err(e) => error_json(&format!("generation failed: {e}")),
     }
 }
 
@@ -5183,7 +5240,12 @@ async fn completions(
         .unwrap_or(state.model_id.as_str())
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return stream_completion(state, segments, params, model_id, false);
+        let include_usage = body
+            .get("stream_options")
+            .and_then(|v| v.get("include_usage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        return stream_completion(state, segments, params, model_id, false, include_usage);
     }
     let ids = match prepare_ids(&state, &segments, params.max_tokens) {
         Ok(v) => v,
@@ -5199,12 +5261,49 @@ async fn completions(
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
         }))
         .into_response(),
-        Err(e) => error_json(&format!("generation failed: {e}")).into_response(),
+        Err(e) => error_json(&format!("generation failed: {e}")),
     }
 }
 
-fn error_json(msg: &str) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({"error": {"message": msg, "type": "internal_error"}}))
+/// T5-05: errors ride their real HTTP status now — the old shape returned
+/// 200 with an error body, so every client treated failures as successful
+/// completions and tried to parse them as one. The body shape is the
+/// OpenAI envelope throughout; the type strings are the contract clients
+/// branch on.
+fn openai_error(
+    status: axum::http::StatusCode,
+    err_type: &str,
+    code: &str,
+    msg: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": {"message": msg, "type": err_type, "code": code}
+        })),
+    )
+        .into_response()
+}
+
+/// Engine-side failure mid-generation: correct shape, 500.
+fn error_json(msg: &str) -> axum::response::Response {
+    openai_error(
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "internal",
+        msg,
+    )
+}
+
+/// The driver/scheduler thread is gone — the spec's 503 shape.
+fn error_driver_down(msg: &str) -> axum::response::Response {
+    openai_error(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "engine_unavailable",
+        msg,
+    )
 }
 
 fn random_seed() -> u64 {
@@ -5343,7 +5442,7 @@ fn prepare_ids(
     use axum::response::IntoResponse;
     let ids = match tokenize_segments(state, segments) {
         Ok(v) => v,
-        Err(e) => return Err(error_json(&format!("generation failed: {e}")).into_response()),
+        Err(e) => return Err(error_json(&format!("generation failed: {e}"))),
     };
     if ids.len() > state.ctx {
         // T5-04: the wording is a machine contract, not prose — Opaline's
@@ -5660,10 +5759,14 @@ enum StreamMsg {
     Text(String),
     Reasoning(String),
     Finish(&'static str),
-    Done {
+    /// Token accounting rides its own message so the SSE layer can honor
+    /// stream_options.include_usage: the finish chunk and the usage chunk
+    /// are separate frames in the OpenAI wire contract, and one channel
+    /// message must map to one SSE event. (T5-05 — the aggregated Done
+    /// frame could not express that.)
+    Usage {
         prompt_tokens: usize,
         completion_tokens: usize,
-        finish: &'static str,
     },
     Err(String),
     End,
@@ -5709,8 +5812,9 @@ fn stream_completion(
     state: ServerState,
     segments: Vec<(String, bool)>,
     params: GenParams,
-    _model_id: String,
+    model_id: String,
     chat: bool,
+    include_usage: bool,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
@@ -5749,7 +5853,7 @@ fn stream_completion(
     });
     if state.tx.send(req).is_err() {
         release_request(&state, n_ids);
-        return error_json("generation failed: scheduler is not running").into_response();
+        return error_driver_down("generation failed: scheduler is not running");
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(64);
     let muse_filter = matches!(state.template.to_lowercase().as_str(), "muse" | "muse-glimmer")
@@ -5776,7 +5880,7 @@ fn stream_completion(
                         cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Some(ContEvent::Done { error, finish, .. }) => {
+                Some(ContEvent::Done { error, finish, prompt_tokens, generated, .. }) => {
                     if !pending_reasoning.is_empty() {
                         let _ = tx.send(StreamMsg::Reasoning(String::from_utf8_lossy(&pending_reasoning).to_string())).await;
                     }
@@ -5786,76 +5890,105 @@ fn stream_completion(
                     if let Some(e) = error {
                         let _ = tx.send(StreamMsg::Err(e)).await;
                     } else {
+                        // T5-05: usage finally flows on the generic stack —
+                        // before this, Opaline read zero token counts here
+                        // and computed context pressure blind.
                         let _ = tx.send(StreamMsg::Finish(finish)).await;
+                        let _ = tx.send(StreamMsg::Usage {
+                            prompt_tokens,
+                            completion_tokens: generated,
+                        }).await;
                     }
                     let _ = tx.send(StreamMsg::End).await;
                     break;
                 }
                 None => {
-                    let _ = tx.send(StreamMsg::End).await;
+                    // The scheduler vanished mid-stream (fatal engine failure
+                    // tears down the whole loop). Sending End here would map
+                    // to [DONE] and disguise a crash as a completion — the
+                    // honest signal is the stream simply ending.
                     break;
                 }
             }
         }
     });
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
-        let event = match msg {
-            StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
-            // usage-carrying terminal message of the qwen4exp driver; the
-            // continuous-batching server never emits it, the Finish arm below
-            // covers its own terminal frame — map identically for completeness.
-            StreamMsg::Done { finish, .. } => {
-                let payload = if chat {
-                    serde_json::json!({
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
-                    })
-                } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}]})
-                };
-                axum::response::sse::Event::default().data(payload.to_string())
+    // T5-05 envelope — one id/created across the response's chunks.
+    let chunk_id_static = unique_id("chatcmpl");
+    let chunk_created_static = now_secs();
+    let mut stream_failed = false;
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
+        // T5-05: same wire contract as the q4 stack — envelope fields on
+        // every chunk, finish and usage as separate terminal frames, usage
+        // only when requested. Before this the generic path sent chunks
+        // with nothing but choices, and no usage at all.
+        let env = |choices: serde_json::Value, extra: serde_json::Value| {
+            let mut payload = serde_json::json!({
+                "id": chunk_id_static,
+                "object": if chat { "chat.completion.chunk" } else { "text_completion.chunk" },
+                "created": chunk_created_static,
+                "model": model_id,
+                "choices": choices,
+            });
+            if let (serde_json::Value::Object(ref mut map), serde_json::Value::Object(x)) = (&mut payload, extra) {
+                for (k, v) in x {
+                    map.insert(k, v);
+                }
             }
-            StreamMsg::Reasoning(chunk) => {
-                let payload = if chat {
-                    serde_json::json!({
-                        "choices": [{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}]
-                    })
+            payload.to_string()
+        };
+        let event: Option<axum::response::sse::Event> = match msg {
+            StreamMsg::End => {
+                if stream_failed {
+                    None
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": "", "reasoning_content": chunk, "finish_reason": null}]})
-                };
-                axum::response::sse::Event::default().data(payload.to_string())
+                    Some(axum::response::sse::Event::default().data("[DONE]"))
+                }
             }
             StreamMsg::Finish(finish) => {
-                // Terminal frame carries the factual reason (A11); content
-                // frames before it always report null.
-                let payload = if chat {
-                    serde_json::json!({
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
-                    })
+                let choices = if chat {
+                    serde_json::json!([{"index": 0, "delta": {}, "finish_reason": finish}])
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                    serde_json::json!([{"index": 0, "text": "", "finish_reason": finish}])
                 };
-                axum::response::sse::Event::default().data(payload.to_string())
+                Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
+            }
+            StreamMsg::Usage { prompt_tokens, completion_tokens } => {
+                if include_usage {
+                    let usage = serde_json::json!({
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens
+                        }
+                    });
+                    Some(axum::response::sse::Event::default().data(env(serde_json::json!([]), usage)))
+                } else {
+                    None
+                }
+            }
+            StreamMsg::Reasoning(chunk) => {
+                let choices = if chat {
+                    serde_json::json!([{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}])
+                } else {
+                    serde_json::json!([{"index": 0, "text": "", "reasoning_content": chunk, "finish_reason": null}])
+                };
+                Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
             }
             StreamMsg::Err(e) => {
-                let payload = serde_json::json!({
-                    "error": {"message": e, "type": "internal_error"}
-                });
-                axum::response::sse::Event::default()
-                    .event("error")
-                    .data(payload.to_string())
+                stream_failed = true;
+                let payload = serde_json::json!({"error": {"message": e, "type": "internal_error"}});
+                Some(axum::response::sse::Event::default().event("error").data(payload.to_string()))
             }
             StreamMsg::Text(chunk) => {
-                let payload = if chat {
-                    serde_json::json!({
-                        "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]
-                    })
+                let choices = if chat {
+                    serde_json::json!([{"index": 0, "delta": {"content": chunk}, "finish_reason": null}])
                 } else {
-                    serde_json::json!({"choices": [{"index": 0, "text": chunk, "finish_reason": null}]})
+                    serde_json::json!([{"index": 0, "text": chunk, "finish_reason": null}])
                 };
-                axum::response::sse::Event::default().data(payload.to_string())
+                Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
             }
         };
-        Ok::<_, std::convert::Infallible>(event)
+        event.map(Ok::<_, std::convert::Infallible>)
     });
     // T5-02: comment keep-alives every 10 s — a long prefill or a quiet
     // stretch must not let proxies/clients idle-timeout the connection.
