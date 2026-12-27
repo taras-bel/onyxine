@@ -4710,155 +4710,79 @@ fn q4_drive(
 ) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
 
-    // Prefix reuse: the session state is valid for exactly `processed`.
-    // First try TEXT-level alignment: the reconstruction the client sends
-    // is byte-identical at text level even when BPE retokenization diverges
-    // at merge boundaries, so a text-prefix match means the whole session is
-    // reusable and only the genuinely-new suffix needs tokenizing+prefill.
+    // T5-06 unified token-space alignment. `ids` is the canonical encoding
+    // of the WHOLE rendered prompt in one pass, so the prefill suffix is
+    // always a slice of it — never a separate re-tokenization of suffix
+    // segments, which diverged at BPE merge boundaries and miscounted
+    // prompt_tokens (spec oracle: processed + suffix == encode(full_text)).
+    // Rollback points are the only positions the recurrent GDN state can
+    // honestly occupy: the live end of processed (pure append — no rewind
+    // at all) and the prompt-end checkpoint. Anything else is a full reset;
+    // tokens.truncate(lcp) without recurrent-state restore is not a valid
+    // rollback for a hybrid model.
     let prompt_text: Vec<u8> = segments.iter().flat_map(|(t, _)| t.as_bytes().iter().copied()).collect();
-    let mut suffix_ids: Option<Vec<u32>> = None;
-    let mut delta_start = 0usize;
-    if !sess.processed.is_empty() && onyxine::envcfg::var_os("REUSEDBG").is_some() {
-        let sw = prompt_text.starts_with(&sess.text_form);
-        let diff = sess.text_form.iter().zip(prompt_text.iter()).position(|(a, b)| a != b);
-        eprintln!("[reusedbg] tf_len={} prompt_len={} starts_with={} first_diff={:?}",
-            sess.text_form.len(), prompt_text.len(), sw, diff);
-        if let Some(d) = diff {
-            let lo = d.saturating_sub(10);
-            eprintln!("[reusedbg] tf_ctx={:?} prompt_ctx={:?}",
-                String::from_utf8_lossy(&sess.text_form[lo..(d + 12).min(sess.text_form.len())]),
-                String::from_utf8_lossy(&prompt_text[lo..(d + 12).min(prompt_text.len())]));
-        }
-    }
-    // Maximal alignment: the whole text form (prompt + generation echo) is a
-    // byte-prefix of the new prompt — byte-exact clients (the GUI) append
-    // directly at the generation end. Checkpoint alignment: only the static
-    // prompt prefix matches — the normal shape for agentic clients that
-    // re-render history — rewind the recurrent state to the prompt end and
-    // re-prefill just the generation echo + new content.
+    let lcp = ids
+        .iter()
+        .zip(sess.processed.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
     let mut rewind_ckpt = false;
-    let align: Option<(usize, usize)> = if !sess.processed.is_empty()
-        && sess.text_form.len() < prompt_text.len()
-        && prompt_text.starts_with(&sess.text_form)
-    {
-        Some((sess.text_form.len(), sess.processed.len()))
-    } else if !sess.processed.is_empty() {
-        match &sess.ckpt {
-            Some(ckpt) => {
-                let pb = ckpt.prompt_bytes.min(sess.text_form.len());
-                if pb > 0 && pb < prompt_text.len() && prompt_text.starts_with(&sess.text_form[..pb]) {
-                    rewind_ckpt = true;
-                    Some((pb, ckpt.prompt_tokens))
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
+    let mut delta_start = if sess.processed.is_empty() || ids.is_empty() {
+        0
+    } else if lcp == sess.processed.len() && lcp < ids.len() {
+        // Pure append at the live state position — the fast path of both
+        // the GUI echo-append and agentic history extension.
+        lcp
+    } else if lcp == ids.len() {
+        // Exact repeat: with no prompt token consumed there are no logits
+        // to seed sampling from, and the position bookkeeping would desync.
+        0
     } else {
-        None
+        // Divergence inside the processed range. The checkpoint is usable
+        // only when it does not reach past the divergence — a state that
+        // forwarded tokens absent from the new prompt is not reuse, it is
+        // silent context corruption.
+        match &sess.ckpt {
+            Some(ckpt) if ckpt.prompt_tokens <= lcp && ckpt.prompt_tokens < ids.len() => {
+                rewind_ckpt = true;
+                ckpt.prompt_tokens
+            }
+            _ => 0,
+        }
     };
-    if let Some((want, tok_start)) = align
-    {
-        // locate the segment boundary at the aligned length. The assistant
-        // content always ends where template markup resumes, so a proper
-        // boundary exists in the structured chat pattern; raw completion
-        // prompts are a single literal segment — splitting inside one is
-        // sound because literal text carries no control-token structure, and
-        // the regenerated suffix still decodes to exactly the prompt bytes.
-        let mut acc = 0usize;
-        let mut boundary: Option<usize> = None;
-        let mut split: Option<(usize, usize)> = None; // (segment idx, byte offset)
-        for (i, (t, markup)) in segments.iter().enumerate() {
-            if acc == want {
-                boundary = Some(i);
-                break;
-            }
-            if acc + t.len() > want {
-                let off = want - acc;
-                // markup segments may also split: generation ends where the
-                // template markup resumes, so the cut practically never lands
-                // inside control-token text — but verify, since a control
-                // token torn in half would parse as meaningless pieces
-                if t.is_char_boundary(off) && !inside_control_token(t.as_bytes(), off) {
-                    split = Some((i, off));
-                }
-                break;
-            }
-            acc += t.len();
-        }
-        if boundary.is_none() && split.is_none() && acc == want {
-            boundary = Some(segments.len());
-        }
-        let suffix_segs: Vec<(String, bool)> = if let Some(bi) = boundary {
-            segments[bi..].to_vec()
-        } else if let Some((si, off)) = split {
-            let mut v = vec![(segments[si].0[off..].to_string(), segments[si].1)];
-            v.extend_from_slice(&segments[si + 1..]);
-            v
-        } else {
-            Vec::new()
-        };
-        if onyxine::envcfg::var_os("REUSEDBG").is_some() {
-            eprintln!("[reusedbg] boundary={:?} split={:?} segs={}", boundary, split, suffix_segs.len());
-        }
-        if !suffix_segs.is_empty() {
-            let suf = tok.encode_segments(&suffix_segs);
-            if onyxine::envcfg::var_os("REUSEDBG").is_some() {
-                eprintln!("[reusedbg] suffix_ids={}", suf.len());
-            }
-            if !suf.is_empty() {
-                suffix_ids = Some(suf);
-                delta_start = tok_start;
-            }
-        }
-    }
-    if suffix_ids.is_none() {
-        // id-level fallback: pure extension reuse, anything else resets.
-        // An EXACT repeat (delta would be empty) must reset too: with no
-        // prompt token consumed there are no logits to seed sampling from,
-        // and the state-position bookkeeping would desync.
-        let lcp = ids
-            .iter()
-            .zip(sess.processed.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        delta_start = if !sess.processed.is_empty() && lcp == sess.processed.len() && lcp < ids.len() {
-            lcp
-        } else {
-            0
-        };
-    }
     if delta_start == 0 {
         sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
         sess.processed.clear();
         sess.text_form.clear();
         sess.ckpt = None;
     } else if rewind_ckpt {
-        if let Some(ckpt) = sess.ckpt.take() {
-            match eng.restore_prompt_ckpt(&mut sess.st, &ckpt) {
-                Ok(()) => {
-                    sess.processed.truncate(ckpt.prompt_tokens);
-                    eprintln!("[q4job] ckpt-rewind to {} tokens ({} bytes)", ckpt.prompt_tokens, ckpt.prompt_bytes);
-                }
-                Err(e) => {
-                    eprintln!("[q4job] ckpt-rewind failed: {e} — full reset");
-                    sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
-                    sess.processed.clear();
-                    sess.text_form.clear();
-                    delta_start = 0;
-                    suffix_ids = None;
-                }
+        let ckpt = sess.ckpt.take().expect("rewind_ckpt implies checkpoint");
+        match eng.restore_prompt_ckpt(&mut sess.st, &ckpt) {
+            Ok(()) => {
+                sess.processed.truncate(ckpt.prompt_tokens);
+                eprintln!("[q4job] ckpt-rewind to {} tokens", ckpt.prompt_tokens);
+            }
+            Err(e) => {
+                eprintln!("[q4job] ckpt-rewind failed: {e} — full reset");
+                sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
+                sess.processed.clear();
+                sess.text_form.clear();
+                sess.ckpt = None;
+                delta_start = 0;
             }
         }
+    }
+    if onyxine::envcfg::var_os("REUSEDBG").is_some() && !sess.processed.is_empty() {
+        eprintln!("[reusedbg] lcp={} processed={} ids={} delta_start={} rewind_ckpt={}",
+            lcp, sess.processed.len(), ids.len(), delta_start, rewind_ckpt);
     }
     let reused = delta_start;
     // the token sequence this drive will prefill: normally the tail of the
     // caller-encoded ids; with text alignment the freshly-encoded suffix
-    let prefill_ids: Vec<u32> = match &suffix_ids {
-        Some(s) => s.clone(),
-        None => ids[delta_start..].to_vec(),
-    };
+    // One canonical tokenization, one honest slice: no re-encode of the
+    // suffix, so processed + prefill == ids by construction (the T5-06
+    // oracle the old segment-splitting path violated at merge boundaries).
+    let prefill_ids: Vec<u32> = ids[delta_start..].to_vec();
 
     let t_drive = std::time::Instant::now();
     let nprefill = prefill_ids.len();
