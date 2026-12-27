@@ -6011,14 +6011,23 @@ async fn complete(
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<ContEvent>();
     let n_ids = ids.len();
     let st2 = state.clone();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_sink = released.clone();
     let req = ContRequest::new(ids, params, move |ev| {
         if let ContEvent::Done { .. } = &ev {
-            release_request(&st2, n_ids);
+            // Terminal accounting is exactly-once even if a future scheduler
+            // bug duplicates Done: usize fetch_sub underflow would otherwise
+            // turn the inflight limiter into a permanently open gate.
+            if !released_sink.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                release_request(&st2, n_ids);
+            }
         }
         let _ = ev_tx.send(ev);
     });
     if state.tx.send(req).is_err() {
-        release_request(&state, n_ids);
+        if !released.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            release_request(&state, n_ids);
+        }
         anyhow::bail!("scheduler is not running");
     }
     let mut out = Vec::new();
@@ -6141,9 +6150,13 @@ fn stream_completion(
     let cancel_sink = cancel.clone();
     let n_ids = ids.len();
     let st2 = state.clone();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_sink = released.clone();
     let req = ContRequest::new(ids, params, move |ev| {
         if let ContEvent::Done { .. } = &ev {
-            release_request(&st2, n_ids);
+            if !released_sink.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                release_request(&st2, n_ids);
+            }
         }
         let est = match &ev {
             ContEvent::Token(_, b) => b.len() + 64,
@@ -6160,7 +6173,9 @@ fn stream_completion(
         }
     });
     if state.tx.send(req).is_err() {
-        release_request(&state, n_ids);
+        if !released.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            release_request(&state, n_ids);
+        }
         return error_driver_down("generation failed: scheduler is not running");
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(64);

@@ -2255,6 +2255,27 @@ pub struct SeqKv {
     pub len: usize,
 }
 
+/// Cheap ownership accounting for the paged KV pool. `refcount_sum` counts
+/// sequence references (a cached prefix block can be referenced by more
+/// than one sequence), while `referenced_blocks` counts distinct physical
+/// blocks with at least one reference. The conservation invariant is:
+/// free + referenced + cached-but-unreferenced == total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPoolSnapshot {
+    pub total_blocks: usize,
+    pub free_blocks: usize,
+    pub referenced_blocks: usize,
+    pub refcount_sum: usize,
+    pub cached_blocks: usize,
+    pub cached_unreferenced_blocks: usize,
+}
+
+impl KvPoolSnapshot {
+    pub fn conserved(&self) -> bool {
+        self.free_blocks + self.referenced_blocks + self.cached_unreferenced_blocks == self.total_blocks
+    }
+}
+
 pub static PROF_GATEUP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_ROUTER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7054,6 +7075,31 @@ impl Engine {
 
     pub fn total_kv_blocks(&self) -> usize {
         self.n_blocks
+    }
+
+    /// Snapshot block ownership without exposing the pool internals. This
+    /// is deliberately O(n_blocks): invariant checks belong in tests/debug
+    /// phase transitions, not on the hot decode path.
+    pub fn kv_pool_snapshot(&self) -> KvPoolSnapshot {
+        let mut referenced_blocks = 0usize;
+        let mut refcount_sum = 0usize;
+        let mut cached_unreferenced_blocks = 0usize;
+        for (b, &refs) in self.block_refs.iter().enumerate() {
+            if refs > 0 {
+                referenced_blocks += 1;
+                refcount_sum += refs as usize;
+            } else if self.cached_phys.contains(&(b as u32)) {
+                cached_unreferenced_blocks += 1;
+            }
+        }
+        KvPoolSnapshot {
+            total_blocks: self.n_blocks,
+            free_blocks: self.free_blocks.len(),
+            referenced_blocks,
+            refcount_sum,
+            cached_blocks: self.cached_phys.len(),
+            cached_unreferenced_blocks,
+        }
     }
 
     /// Prefill a prompt into a paged sequence (chunked to the prefill batch

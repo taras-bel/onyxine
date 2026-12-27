@@ -6,7 +6,7 @@
 // single mixed batch, so the weight matrices are read once per step and a
 // long prompt no longer freezes the requests already generating.
 
-use crate::engine::{BatchRow, Engine, SeqKv, KV_BLOCK};
+use crate::engine::{BatchRow, Engine, KvPoolSnapshot, SeqKv, KV_BLOCK};
 use crate::sample::{apply_util_cap, GenParams, Sampler, StopFilter};
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -127,6 +127,20 @@ pub struct ContStats {
     pub prefill_tokens: u64,
 }
 
+/// Phase-transition invariant view of the scheduler. `inflight_requests`
+/// is the number of requests owned by this engine (active + pending); HTTP
+/// admission reservations wrap that lifecycle in `main.rs` and must return
+/// to zero once these requests have all emitted exactly one Done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContInvariantSnapshot {
+    pub active_len: usize,
+    pub pending_len: usize,
+    pub inflight_requests: usize,
+    pub prompts: u64,
+    pub completed: u64,
+    pub kv: KvPoolSnapshot,
+}
+
 pub struct ContEngine {
     engine: Engine,
     active: Vec<Active>,
@@ -192,6 +206,17 @@ impl ContEngine {
 
     pub fn has_work(&self) -> bool {
         !self.active.is_empty() || !self.pending.is_empty()
+    }
+
+    pub fn invariant_snapshot(&self) -> ContInvariantSnapshot {
+        ContInvariantSnapshot {
+            active_len: self.active.len(),
+            pending_len: self.pending.len(),
+            inflight_requests: self.active.len() + self.pending.len(),
+            prompts: self.stats.prompts,
+            completed: self.stats.completed,
+            kv: self.engine.kv_pool_snapshot(),
+        }
     }
 
     fn cancelled(params: &GenParams) -> bool {
@@ -844,6 +869,49 @@ mod tests {
         assert_eq!(cont.pending(), 0);
         let events = log.lock().unwrap();
         assert_eq!(events.as_slice(), &[ContFinish::Cancelled]);
+    }
+
+    /// State-machine observability for the vLLM/SGLang-style checks: the
+    /// scheduler can cheaply prove queue drainage and KV-block conservation
+    /// at phase transitions instead of inferring leaks from hangs.
+    #[test]
+    fn invariant_snapshot_tracks_queue_and_kv_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cont = tiny_cont_engine(&dir, 64, 2);
+        cont.set_prefill_chunk(2);
+        let total_blocks = cont.engine().total_kv_blocks();
+        let params = GenParams { max_tokens: 4, temperature: 0.0, seed: 3, ..Default::default() };
+
+        let snap = cont.invariant_snapshot();
+        assert_eq!(snap.active_len, 0);
+        assert_eq!(snap.pending_len, 0);
+        assert_eq!(snap.inflight_requests, 0);
+        assert!(snap.kv.conserved(), "initial KV pool not conserved: {:?}", snap.kv);
+
+        for _ in 0..2 {
+            let (sink, _log) = finish_log();
+            cont.submit(ContRequest::new(vec![1, 3, 4, 5, 6], params.clone(), sink));
+        }
+        let snap = cont.invariant_snapshot();
+        assert_eq!(snap.pending_len, 2);
+        assert_eq!(snap.inflight_requests, 2);
+
+        assert!(cont.step().unwrap());
+        let snap = cont.invariant_snapshot();
+        assert_eq!(snap.active_len, 1);
+        assert_eq!(snap.pending_len, 1);
+        assert_eq!(snap.inflight_requests, 2);
+        assert!(snap.kv.referenced_blocks >= 1, "mid-prefill must own KV: {:?}", snap.kv);
+        assert!(snap.kv.conserved(), "mid-prefill KV pool not conserved: {:?}", snap.kv);
+
+        cont.fail_all("injected fatal");
+        let snap = cont.invariant_snapshot();
+        assert_eq!(snap.active_len, 0);
+        assert_eq!(snap.pending_len, 0);
+        assert_eq!(snap.inflight_requests, 0);
+        assert_eq!(snap.kv.refcount_sum, 0, "sequence references leaked: {:?}", snap.kv);
+        assert_eq!(snap.kv.free_blocks, total_blocks);
+        assert!(snap.kv.conserved(), "post-drain KV pool not conserved: {:?}", snap.kv);
     }
 
     /// A continuous batch of two requests must produce the same tokens as
