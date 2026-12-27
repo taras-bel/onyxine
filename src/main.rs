@@ -3524,7 +3524,7 @@ fn emit_utf8(pending: &mut Vec<u8>, bytes: &[u8]) {
 
 // ------------------------- OpenAI-compatible server -------------------------
 
-use onyxine::cont::{ContEngine, ContEvent, ContRequest};
+use onyxine::cont::{ContEngine, ContEvent, ContFinish, ContRequest};
 
 struct Server {
     model: std::sync::Arc<Model>,
@@ -6037,11 +6037,19 @@ async fn complete(
                     out.extend_from_slice(&bytes);
                 }
             }
-            Some(ContEvent::Done { prompt_tokens, generated, cached_tokens, error, finish }) => {
-                if let Some(e) = error {
+            Some(ContEvent::Done { prompt_tokens, generated, cached_tokens, finish }) => {
+                if let Some(e) = finish.error_message() {
                     anyhow::bail!("{e}");
                 }
-                return Ok((String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&reasoning).to_string(), prompt_tokens, generated, finish, cached_tokens));
+                let Some(reason) = finish.openai_reason() else {
+                    // Cancellation is an internal terminal state, never an
+                    // OpenAI finish_reason. By the time it happens the client
+                    // is normally already gone; if not, an honest error is
+                    // still better than inventing a wire enum upstream does
+                    // not define.
+                    anyhow::bail!("request cancelled");
+                };
+                return Ok((String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&reasoning).to_string(), prompt_tokens, generated, reason, cached_tokens));
             }
             None => anyhow::bail!("scheduler stopped"),
         }
@@ -6180,27 +6188,37 @@ fn stream_completion(
                         cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Some(ContEvent::Done { error, finish, prompt_tokens, generated, cached_tokens, .. }) => {
+                Some(ContEvent::Done { finish, prompt_tokens, generated, cached_tokens, .. }) => {
                     if !pending_reasoning.is_empty() {
                         let _ = tx.send(StreamMsg::Reasoning(String::from_utf8_lossy(&pending_reasoning).to_string())).await;
                     }
                     if !pending.is_empty() {
                         let _ = tx.send(StreamMsg::Text(String::from_utf8_lossy(&pending).to_string())).await;
                     }
-                    if let Some(e) = error {
-                        let _ = tx.send(StreamMsg::Err(e)).await;
-                    } else {
-                        // T5-05: usage finally flows on the generic stack —
-                        // before this, Opaline read zero token counts here
-                        // and computed context pressure blind.
-                        let _ = tx.send(StreamMsg::Finish(finish)).await;
-                        let _ = tx.send(StreamMsg::Usage {
-                            prompt_tokens,
-                            completion_tokens: generated,
-                            cached_tokens,
-                        }).await;
+                    match finish {
+                        ContFinish::Error(e) => {
+                            let _ = tx.send(StreamMsg::Err(e.to_string())).await;
+                            let _ = tx.send(StreamMsg::End).await;
+                        }
+                        ContFinish::Cancelled => {
+                            // Mid-stream cancellation closes the SSE body
+                            // without [DONE] or a fabricated finish_reason;
+                            // upstream has no wire value for it (T5-09).
+                        }
+                        ContFinish::Stop | ContFinish::Length => {
+                            // T5-05: usage finally flows on the generic stack —
+                            // before this, Opaline read zero token counts here
+                            // and computed context pressure blind.
+                            let reason = finish.openai_reason().expect("stop/length always map");
+                            let _ = tx.send(StreamMsg::Finish(reason)).await;
+                            let _ = tx.send(StreamMsg::Usage {
+                                prompt_tokens,
+                                completion_tokens: generated,
+                                cached_tokens,
+                            }).await;
+                            let _ = tx.send(StreamMsg::End).await;
+                        }
                     }
-                    let _ = tx.send(StreamMsg::End).await;
                     break;
                 }
                 None => {

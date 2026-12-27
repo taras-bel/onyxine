@@ -12,6 +12,35 @@ use anyhow::Result;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+/// Terminal state of a continuous-batching request. `Error` carries the
+/// honest engine/admission failure; `Cancelled` is deliberately not an
+/// OpenAI finish reason and must be mapped away at the HTTP boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContFinish {
+    Stop,
+    Length,
+    Cancelled,
+    Error(std::sync::Arc<str>),
+}
+
+impl ContFinish {
+    /// The only values legal in OpenAI's `finish_reason` wire field.
+    pub fn openai_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Stop => Some("stop"),
+            Self::Length => Some("length"),
+            Self::Cancelled | Self::Error(_) => None,
+        }
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Error(msg) => Some(msg),
+            _ => None,
+        }
+    }
+}
+
 /// Events a request's sink receives. `Done` is always the last event.
 pub enum ContEvent {
     /// (token id, decoded piece)
@@ -22,11 +51,7 @@ pub enum ContEvent {
         /// Prompt tokens served from the prefix cache instead of being
         /// forwarded — the value OpenAI reports as cached_tokens.
         cached_tokens: usize,
-        error: Option<String>,
-        /// Why generation ended: "stop" (eos/eot/stop-string), "length"
-        /// (max_tokens or context full), "cancel" (client disconnect or
-        /// shutdown). Admit-failure errors report "error".
-        finish: &'static str,
+        finish: ContFinish,
     },
 }
 
@@ -83,7 +108,7 @@ struct Active {
     /// Token to forward for the next decode step.
     feed: Option<u32>,
     /// Why generation ended, recorded at the stop decision (A07).
-    stop_reason: &'static str,
+    stop_reason: ContFinish,
     sink: Box<dyn FnMut(ContEvent) + Send>,
 }
 
@@ -189,8 +214,7 @@ impl ContEngine {
             prompt_tokens: a.prompt_tokens,
             generated: a.generated,
             cached_tokens: cached,
-            error: None,
-            finish: a.stop_reason,
+            finish: a.stop_reason.clone(),
         });
         self.stats.completed += 1;
     }
@@ -202,8 +226,7 @@ impl ContEngine {
             prompt_tokens: a.prompt_tokens,
             generated: a.generated,
             cached_tokens: cached,
-            error: Some(msg),
-            finish: "error",
+            finish: ContFinish::Error(std::sync::Arc::from(msg)),
         });
         self.stats.completed += 1;
     }
@@ -214,14 +237,14 @@ impl ContEngine {
         let ContRequest { ids, params, mut sink } = req;
         let pt = ids.len();
         let fail = |sink: &mut Box<dyn FnMut(ContEvent) + Send>, pt: usize, msg: String| {
-            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, cached_tokens: 0, error: Some(msg), finish: "error" });
+            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, cached_tokens: 0, finish: ContFinish::Error(std::sync::Arc::from(msg)) });
         };
         if ids.is_empty() {
             fail(&mut sink, 0, "empty prompt".into());
             return;
         }
         if params.max_tokens == 0 {
-            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, cached_tokens: 0, error: None, finish: "length" });
+            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, cached_tokens: 0, finish: ContFinish::Length });
             return;
         }
         if ids.len() > self.engine.ctx {
@@ -266,7 +289,7 @@ impl ContEngine {
             prefix_hit_tokens: matched * KV_BLOCK,
             prefix_hash,
             feed: None,
-            stop_reason: "stop",
+            stop_reason: ContFinish::Stop,
             sink,
         });
     }
@@ -334,7 +357,7 @@ impl ContEngine {
         for i in 0..n_active {
             let prefilling = self.active[i].prompt_cursor < self.active[i].prompt_tokens;
             if Self::cancelled(&self.active[i].params) {
-                self.active[i].stop_reason = "cancel";
+                self.active[i].stop_reason = ContFinish::Cancelled;
                 done_idx.push(i);
                 continue;
             }
@@ -347,7 +370,7 @@ impl ContEngine {
             } else if self.active[i].feed.is_some() {
                 let a = &mut self.active[i];
                 if a.kv.len >= self.engine.ctx {
-                    a.stop_reason = "length";
+                    a.stop_reason = ContFinish::Length;
                     done_idx.push(i);
                     continue;
                 }
@@ -483,7 +506,7 @@ impl ContEngine {
                 || a.generated >= a.params.max_tokens
                 || a.kv.len >= self.engine.ctx;
             if stop {
-                a.stop_reason = if eot { "stop" } else { "length" };
+                a.stop_reason = if eot { ContFinish::Stop } else { ContFinish::Length };
                 finished.push(si);
             } else {
                 a.feed = Some(next);
@@ -528,7 +551,7 @@ impl ContEngine {
                     || a.generated >= a.params.max_tokens
                     || a.kv.len >= self.engine.ctx;
                 if stop {
-                    a.stop_reason = if eot { "stop" } else { "length" };
+                    a.stop_reason = if eot { ContFinish::Stop } else { ContFinish::Length };
                     finished.push(pidx);
                 } else {
                     a.feed = Some(next);
@@ -642,7 +665,17 @@ mod tests {
         ids
     }
 
-    type Out = Arc<Mutex<(String, Option<(usize, usize, Option<String>)>)>>;
+    #[test]
+    fn finish_wire_mapping_never_emits_cancel_or_error() {
+        assert_eq!(ContFinish::Stop.openai_reason(), Some("stop"));
+        assert_eq!(ContFinish::Length.openai_reason(), Some("length"));
+        assert_eq!(ContFinish::Cancelled.openai_reason(), None);
+        let err = ContFinish::Error(std::sync::Arc::from("boom"));
+        assert_eq!(err.openai_reason(), None);
+        assert_eq!(err.error_message(), Some("boom"));
+    }
+
+    type Out = Arc<Mutex<(String, Option<(usize, usize, ContFinish)>)>>;
     fn collect() -> (impl FnMut(ContEvent) + Send + 'static, Out) {
         let out = Arc::new(Mutex::new((String::new(), None)));
         let out2 = out.clone();
@@ -650,8 +683,8 @@ mod tests {
             let mut g = out2.lock().unwrap();
             match ev {
                 ContEvent::Token(_, b) => g.0.push_str(&String::from_utf8_lossy(&b)),
-                ContEvent::Done { prompt_tokens, generated, error, .. } => {
-                    g.1 = Some((prompt_tokens, generated, error));
+                ContEvent::Done { prompt_tokens, generated, finish, .. } => {
+                    g.1 = Some((prompt_tokens, generated, finish));
                 }
             }
         };
@@ -745,8 +778,8 @@ mod tests {
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks, "KV blocks leaked");
         for (i, out) in outs.iter().enumerate() {
             let g = out.lock().unwrap();
-            let (pt, gen_, err) = g.1.clone().expect("request never finished");
-            assert!(err.is_none(), "request failed: {err:?}");
+            let (pt, gen_, finish) = g.1.clone().expect("request never finished");
+            assert!(finish.error_message().is_none(), "request failed: {finish:?}");
             assert_eq!(gen_, 6);
             assert!(pt > 0);
             assert_eq!(g.0, reference[i], "request {i} text differs from sequential");
@@ -810,8 +843,8 @@ mod tests {
         );
         for (i, out) in outs.iter().enumerate() {
             let g = out.lock().unwrap();
-            let (_, gen_, err) = g.1.clone().expect("request never finished");
-            assert!(err.is_none(), "request {i} failed: {err:?}");
+            let (_, gen_, finish) = g.1.clone().expect("request never finished");
+            assert!(finish.error_message().is_none(), "request {i} failed: {finish:?}");
             assert_eq!(gen_, 3, "request {i} token count");
             assert_eq!(g.0, reference[i], "request {i} text differs from sequential");
         }
@@ -853,8 +886,8 @@ mod tests {
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
         for (i, out) in outs.iter().enumerate() {
             let g = out.lock().unwrap();
-            let (_, gen_, err) = g.1.clone().expect("request never finished");
-            assert!(err.is_none(), "request failed: {err:?}");
+            let (_, gen_, finish) = g.1.clone().expect("request never finished");
+            assert!(finish.error_message().is_none(), "request failed: {finish:?}");
             assert_eq!(gen_, 3);
             assert_eq!(g.0, reference[i]);
         }
@@ -1010,8 +1043,8 @@ mod tests {
         );
         for (i, out) in outs.iter().enumerate() {
             let g = out.lock().unwrap();
-            let (_, gen_, err) = g.1.clone().expect("request never finished");
-            assert!(err.is_none(), "request failed: {err:?}");
+            let (_, gen_, finish) = g.1.clone().expect("request never finished");
+            assert!(finish.error_message().is_none(), "request failed: {finish:?}");
             assert_eq!(gen_, 2);
             assert_eq!(g.0, reference[i], "request {i} text differs from sequential");
         }
@@ -1040,8 +1073,8 @@ mod tests {
             cont.submit(ContRequest::new(ids.clone(), params.clone(), sink));
             cont.run_until_idle().unwrap();
             let g = out.lock().unwrap();
-            let (_, gen_, err) = g.1.clone().expect("request never finished");
-            assert!(err.is_none(), "request failed: {err:?}");
+            let (_, gen_, finish) = g.1.clone().expect("request never finished");
+            assert!(finish.error_message().is_none(), "request failed: {finish:?}");
             assert_eq!(gen_, 2);
             texts.push(g.0.clone());
         }
@@ -1073,8 +1106,8 @@ mod tests {
         cont.submit(ContRequest::new(ids, params, sink));
         cont.run_until_idle().unwrap();
         let g = out.lock().unwrap();
-        let (got_pt, generated, err) = g.1.clone().expect("request never finished");
-        assert!(err.is_none(), "unexpected error: {err:?}");
+        let (got_pt, generated, finish) = g.1.clone().expect("request never finished");
+        assert!(finish.error_message().is_none(), "unexpected error: {finish:?}");
         assert_eq!(got_pt, pt);
         // Prefill stores pt tokens and samples one; each further token needs
         // one more position, so the run stops when the context is full.
@@ -1111,8 +1144,8 @@ mod tests {
         cont.submit(ContRequest::new(ids, params, sink));
         cont.run_until_idle().unwrap();
         let g = out.lock().unwrap();
-        let (_, generated, err) = g.1.clone().expect("request never finished");
-        assert!(err.is_none());
+        let (_, generated, finish) = g.1.clone().expect("request never finished");
+        assert!(matches!(finish, ContFinish::Cancelled), "unexpected finish: {finish:?}");
         assert_eq!(generated, 0);
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
     }
