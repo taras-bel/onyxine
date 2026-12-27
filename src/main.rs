@@ -4230,7 +4230,14 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
     m5_popularity_env(path);
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
-    let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);
+    // T5-06 BOS audit: bos_token_id alone is not consent — a model whose
+    // metadata says add_bos_token=false must not get one forced in front
+    // of every request (the generic generate path already honors this).
+    let bos = if tok.add_bos {
+        gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32)
+    } else {
+        None
+    };
     drop(gg);
 
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
@@ -4531,7 +4538,14 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
     }
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
-    let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);
+    // T5-06 BOS audit: bos_token_id alone is not consent — a model whose
+    // metadata says add_bos_token=false must not get one forced in front
+    // of every request (the generic generate path already honors this).
+    let bos = if tok.add_bos {
+        gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32)
+    } else {
+        None
+    };
     drop(gg);
 
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
