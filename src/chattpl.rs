@@ -142,20 +142,6 @@ fn validate_input_value(v: &JsonValue, path: &str) -> Result<(), ChatTemplateErr
                         ));
                     }
                 }
-                if k == "type" {
-                    if let Some(s) = x.as_str() {
-                        let ok = !s.is_empty()
-                            && s.len() <= 64
-                            && s.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-                            });
-                        if !ok {
-                            return Err(ChatTemplateError::InvalidInput(
-                                "type discriminator is outside the safe enum shape",
-                            ));
-                        }
-                    }
-                }
                 validate_input_value(x, &child)?;
             }
         }
@@ -185,9 +171,21 @@ fn whitespace_edges(s: &str) -> (usize, usize) {
 }
 
 #[derive(Debug, Clone)]
-struct Mark {
+struct Sentinels {
     start: String,
     end: String,
+}
+
+fn sentinels_for_nonce(nonce: u64) -> Sentinels {
+    // One pair per render, not one pair per string. Provenance only needs a
+    // user/template boundary; identical START prefixes also preserve sorted
+    // key order for ordinary non-prefix keys, unlike unique per-key prefixes.
+    // '#' is unaffected by case/trim/JSON escaping and sorts before common
+    // alphanumeric continuations when one key is a prefix of another.
+    Sentinels {
+        start: format!("#0{nonce:020}0#"),
+        end: format!("#1{nonce:020}1#"),
+    }
 }
 
 fn wrap_text(s: &str, start: &str, end: &str) -> String {
@@ -198,46 +196,551 @@ fn wrap_text(s: &str, start: &str, end: &str) -> String {
     format!("{}{}{}{}{}", &s[..lo], start, &s[lo..hi], end, &s[hi..])
 }
 
-fn wrappable_string(path: &str, s: &str) -> bool {
+fn wrap_plain_string(s: &mut String, sen: &Sentinels) {
     if s.chars().all(char::is_whitespace) {
-        // Whitespace-only strings cannot mint a control token and wrapping
-        // them would only disturb trim semantics. They remain byte-identical
-        // text in both rendering modes.
-        return false;
+        return;
     }
-    // Protocol discriminators are validated above and are deliberately exact:
-    // wrapping them would change template control flow rather than merely
-    // annotating output bytes.
-    !path.ends_with("/role") && !path.ends_with("/type")
+    *s = wrap_text(s, &sen.start, &sen.end);
 }
 
-fn wrap_user_value(v: &mut JsonValue, path: &str, marks: &mut Vec<Mark>, nonce: u64) {
+fn wrap_user_key(k: &str, sen: &Sentinels) -> String {
+    if k.chars().all(char::is_whitespace) {
+        return k.to_string();
+    }
+    wrap_text(k, &sen.start, &sen.end)
+}
+
+fn wrap_freeform(v: &mut JsonValue, sen: &Sentinels) {
     match v {
-        JsonValue::String(s) => {
-            if !wrappable_string(path, s) {
-                return;
-            }
-            let id = marks.len();
-            let start = format!("@0{nonce:020}0{id:08}0@");
-            let end = format!("@1{nonce:020}1{id:08}1@");
-            *s = wrap_text(s, &start, &end);
-            marks.push(Mark { start, end });
-        }
+        JsonValue::String(s) => wrap_plain_string(s, sen),
         JsonValue::Array(xs) => {
-            for (i, x) in xs.iter_mut().enumerate() {
-                wrap_user_value(x, &format!("{path}/{i}"), marks, nonce);
+            for x in xs {
+                wrap_freeform(x, sen);
             }
         }
         JsonValue::Object(m) => {
-            let keys: Vec<String> = m.keys().cloned().collect();
-            for k in keys {
-                if let Some(mut x) = m.remove(&k) {
-                    wrap_user_value(&mut x, &format!("{path}/{k}"), marks, nonce);
-                    m.insert(k, x);
-                }
+            let old = std::mem::take(m);
+            let mut out = Map::new();
+            for (k, mut x) in old {
+                wrap_freeform(&mut x, sen);
+                out.insert(wrap_user_key(&k, sen), x);
             }
+            *m = out;
         }
         _ => {}
+    }
+}
+
+fn safe_type_tag(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn validate_type_string(x: &JsonValue) -> Result<(), ChatTemplateError> {
+    if let Some(s) = x.as_str() {
+        if !safe_type_tag(s) {
+            return Err(ChatTemplateError::InvalidInput(
+                "type discriminator is outside the safe enum shape",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_schema_type(x: &JsonValue) -> Result<(), ChatTemplateError> {
+    match x {
+        JsonValue::String(_) => validate_type_string(x),
+        JsonValue::Array(xs) => {
+            for x in xs {
+                if !x.as_str().is_some_and(safe_type_tag) {
+                    return Err(ChatTemplateError::InvalidInput(
+                        "schema type array contains a non-enum value",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn wrap_schema_map(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        wrap_schema_value(&mut x, sen)?;
+        out.insert(wrap_user_key(&k, sen), x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_schema_array(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    if let JsonValue::Array(xs) = v {
+        for x in xs {
+            wrap_schema_value(x, sen)?;
+        }
+    } else {
+        wrap_freeform(v, sen);
+    }
+    Ok(())
+}
+
+fn wrap_dependent_required(v: &mut JsonValue, sen: &Sentinels) {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return;
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        wrap_freeform(&mut x, sen);
+        out.insert(wrap_user_key(&k, sen), x);
+    }
+    *m = out;
+}
+
+fn is_schema_key(k: &str) -> bool {
+    matches!(
+        k,
+        "$schema"
+            | "$id"
+            | "$ref"
+            | "$comment"
+            | "id"
+            | "title"
+            | "description"
+            | "type"
+            | "enum"
+            | "const"
+            | "default"
+            | "examples"
+            | "readOnly"
+            | "writeOnly"
+            | "deprecated"
+            | "format"
+            | "contentMediaType"
+            | "contentEncoding"
+            | "properties"
+            | "patternProperties"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "items"
+            | "prefixItems"
+            | "contains"
+            | "propertyNames"
+            | "required"
+            | "dependentRequired"
+            | "dependentSchemas"
+            | "allOf"
+            | "anyOf"
+            | "oneOf"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "multipleOf"
+            | "minLength"
+            | "maxLength"
+            | "pattern"
+            | "minItems"
+            | "maxItems"
+            | "uniqueItems"
+            | "minProperties"
+            | "maxProperties"
+            | "nullable"
+    )
+}
+
+fn wrap_schema_value(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    match v {
+        JsonValue::Object(m) => {
+            let old = std::mem::take(m);
+            let mut out = Map::new();
+            for (k, mut x) in old {
+                let out_key = match k.as_str() {
+                    "properties" | "patternProperties" | "$defs" | "dependentSchemas" => {
+                        wrap_schema_map(&mut x, sen)?;
+                        k.clone()
+                    }
+                    "items"
+                    | "additionalProperties"
+                    | "unevaluatedProperties"
+                    | "contains"
+                    | "propertyNames"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else" => {
+                        wrap_schema_value(&mut x, sen)?;
+                        k.clone()
+                    }
+                    "prefixItems" | "allOf" | "anyOf" | "oneOf" => {
+                        wrap_schema_array(&mut x, sen)?;
+                        k.clone()
+                    }
+                    "dependentRequired" => {
+                        wrap_dependent_required(&mut x, sen);
+                        k.clone()
+                    }
+                    "type" => {
+                        validate_schema_type(&x)?;
+                        k.clone()
+                    }
+                    _ if is_schema_key(&k) => {
+                        wrap_freeform(&mut x, sen);
+                        k.clone()
+                    }
+                    _ => {
+                        wrap_freeform(&mut x, sen);
+                        wrap_user_key(&k, sen)
+                    }
+                };
+                out.insert(out_key, x);
+            }
+            *m = out;
+        }
+        JsonValue::Array(xs) => {
+            for x in xs {
+                wrap_schema_value(x, sen)?;
+            }
+        }
+        JsonValue::String(s) => wrap_plain_string(s, sen),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn wrap_media_object(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "type" => {
+                validate_type_string(&x)?;
+                k.clone()
+            }
+            "detail" => {
+                if let Some(s) = x.as_str() {
+                    if !matches!(s, "auto" | "low" | "high") {
+                        return Err(ChatTemplateError::InvalidInput(
+                            "media detail is not a supported enum value",
+                        ));
+                    }
+                }
+                k.clone()
+            }
+            "url" | "mime_type" | "format" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_content_part(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "type" => {
+                validate_type_string(&x)?;
+                k.clone()
+            }
+            "text" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            "image_url" | "input_audio" | "video_url" | "file" => {
+                wrap_media_object(&mut x, sen)?;
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_message_content(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    match v {
+        JsonValue::String(s) => wrap_plain_string(s, sen),
+        JsonValue::Array(xs) => {
+            for x in xs {
+                wrap_content_part(x, sen)?;
+            }
+        }
+        _ => wrap_freeform(v, sen),
+    }
+    Ok(())
+}
+
+fn wrap_tool_call_function(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "name" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            "arguments" => {
+                match &mut x {
+                    JsonValue::String(s) => wrap_plain_string(s, sen),
+                    JsonValue::Object(_) | JsonValue::Array(_) => wrap_freeform(&mut x, sen),
+                    _ => {}
+                }
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_tool_call(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "type" => {
+                validate_type_string(&x)?;
+                k.clone()
+            }
+            "function" => {
+                wrap_tool_call_function(&mut x, sen)?;
+                k.clone()
+            }
+            "id" | "index" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_tool_calls(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    if let JsonValue::Array(xs) = v {
+        for x in xs {
+            wrap_tool_call(x, sen)?;
+        }
+    } else {
+        wrap_freeform(v, sen);
+    }
+    Ok(())
+}
+
+fn wrap_message(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "role" => k.clone(),
+            "content" => {
+                wrap_message_content(&mut x, sen)?;
+                k.clone()
+            }
+            "tool_calls" => {
+                wrap_tool_calls(&mut x, sen)?;
+                k.clone()
+            }
+            "name" | "tool_call_id" | "refusal" | "reasoning" | "reasoning_content" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_messages(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    if let JsonValue::Array(xs) = v {
+        for x in xs {
+            wrap_message(x, sen)?;
+        }
+    } else {
+        wrap_freeform(v, sen);
+    }
+    Ok(())
+}
+
+fn wrap_tool_function_def(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "parameters" | "response" => {
+                wrap_schema_value(&mut x, sen)?;
+                k.clone()
+            }
+            "name" | "description" | "strict" | "defer_loading" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_tool_def(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "type" => {
+                validate_type_string(&x)?;
+                k.clone()
+            }
+            "function" => {
+                wrap_tool_function_def(&mut x, sen)?;
+                k.clone()
+            }
+            "tools" => {
+                if let JsonValue::Array(xs) = &mut x {
+                    for member in xs {
+                        wrap_tool_def(member, sen)?;
+                    }
+                } else {
+                    wrap_freeform(&mut x, sen);
+                }
+                k.clone()
+            }
+            "name" | "description" | "defer_loading" => {
+                wrap_freeform(&mut x, sen);
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_tools(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    if let JsonValue::Array(xs) = v {
+        for x in xs {
+            wrap_tool_def(x, sen)?;
+        }
+    } else {
+        wrap_freeform(v, sen);
+    }
+    Ok(())
+}
+
+fn wrap_tool_choice(v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    let JsonValue::Object(m) = v else {
+        wrap_freeform(v, sen);
+        return Ok(());
+    };
+    let old = std::mem::take(m);
+    let mut out = Map::new();
+    for (k, mut x) in old {
+        let out_key = match k.as_str() {
+            "type" => {
+                validate_type_string(&x)?;
+                k.clone()
+            }
+            "function" => {
+                wrap_tool_call_function(&mut x, sen)?;
+                k.clone()
+            }
+            _ => {
+                wrap_freeform(&mut x, sen);
+                wrap_user_key(&k, sen)
+            }
+        };
+        out.insert(out_key, x);
+    }
+    *m = out;
+    Ok(())
+}
+
+fn wrap_user_root(key: &str, v: &mut JsonValue, sen: &Sentinels) -> Result<(), ChatTemplateError> {
+    match key {
+        "messages" => wrap_messages(v, sen),
+        "tools" => wrap_tools(v, sen),
+        "tool_choice" => wrap_tool_choice(v, sen),
+        _ => {
+            wrap_freeform(v, sen);
+            Ok(())
+        }
     }
 }
 
@@ -313,98 +816,75 @@ struct Span {
     outer_end: usize,
 }
 
-fn marker_at(shadow: &str, byte_pos: usize, marks: &[Mark]) -> Option<(usize, bool, usize)> {
-    // Fixed sentinel shape: @ + kind + 20 nonce digits + kind + 8 id digits
-    // + kind + @. Parse the shape directly instead of comparing every mark
-    // at every '@'; user-controlled string counts must not make scanning
-    // quadratic.
-    const MARK_LEN: usize = 33;
+fn marker_at(shadow: &str, byte_pos: usize, sen: &Sentinels) -> Option<(bool, usize)> {
+    // Fixed sentinel shape: # + kind + 20 nonce digits + kind + #.
+    // Parse the shape directly; scanning stays linear in output bytes no
+    // matter how many user-controlled strings were wrapped.
+    const MARK_LEN: usize = 24;
     let b = shadow.as_bytes();
-    if byte_pos + MARK_LEN > b.len() || b[byte_pos] != b'@' {
+    if byte_pos + MARK_LEN > b.len() || b[byte_pos] != b'#' {
         return None;
     }
     let kind = b[byte_pos + 1];
-    if !matches!(kind, b'0' | b'1')
-        || b[byte_pos + 22] != kind
-        || b[byte_pos + 31] != kind
-        || b[byte_pos + 32] != b'@'
-    {
+    if !matches!(kind, b'0' | b'1') || b[byte_pos + 22] != kind || b[byte_pos + 23] != b'#' {
         return None;
     }
     if !b[byte_pos + 2..byte_pos + 22]
         .iter()
         .all(u8::is_ascii_digit)
-        || !b[byte_pos + 23..byte_pos + 31]
-            .iter()
-            .all(u8::is_ascii_digit)
     {
         return None;
     }
-    let mut id = 0usize;
-    for d in &b[byte_pos + 23..byte_pos + 31] {
-        id = id.checked_mul(10)?.checked_add(usize::from(d - b'0'))?;
-    }
-    let m = marks.get(id)?;
     let is_start = kind == b'0';
-    let expected = if is_start { &m.start } else { &m.end };
+    let expected = if is_start { &sen.start } else { &sen.end };
     let rest = &shadow[byte_pos..];
     rest.starts_with(expected)
-        .then_some((id, is_start, expected.len()))
+        .then_some((is_start, expected.len()))
 }
 
 fn segment_shadow(
     shadow: &str,
     normal: &str,
-    marks: &[Mark],
+    sen: &Sentinels,
 ) -> Result<Vec<(String, bool)>, ChatTemplateError> {
     let mut events = Vec::new();
     let mut i = 0usize;
     while i < shadow.len() {
-        if shadow.as_bytes()[i] != b'@' {
+        if shadow.as_bytes()[i] != b'#' {
             i += 1;
             continue;
         }
-        if let Some((id, is_start, len)) = marker_at(shadow, i, marks) {
-            events.push((i, id, is_start, len));
-            // Marker strings themselves end in '@'. Never reinterpret bytes
-            // inside a matched marker as another marker start; overlapping
-            // events would be a provenance artifact, not user structure.
+        if let Some((is_start, len)) = marker_at(shadow, i, sen) {
+            events.push((i, is_start, len));
+            // Never reinterpret bytes inside a matched marker as another
+            // marker; overlap is a scanning artifact, not user structure.
             i += len;
         } else {
             i += 1;
         }
     }
-    let mut counts = vec![[0usize, 0usize]; marks.len()];
-    for (_, id, is_start, _) in &events {
-        counts[*id][usize::from(!is_start)] += 1;
-    }
-    for c in counts {
-        if c[0] != c[1] {
-            return Err(ChatTemplateError::Provenance(
-                "sentinel pair was split or partly elided",
-            ));
-        }
+    let starts = events.iter().filter(|(_, is_start, _)| *is_start).count();
+    let ends = events.len() - starts;
+    if starts != ends {
+        return Err(ChatTemplateError::Provenance(
+            "sentinel pair was split or partly elided",
+        ));
     }
 
     let mut spans = Vec::new();
-    let mut open: Option<(usize, usize, usize)> = None; // id, outer_start, content_start
-    for (pos, id, is_start, len) in events {
+    let mut open: Option<(usize, usize)> = None; // outer_start, content_start
+    for (pos, is_start, len) in events {
         if is_start {
             if open.is_some() {
                 return Err(ChatTemplateError::Provenance(
                     "sentinel pairs are nested or interleaved",
                 ));
             }
-            open = Some((id, pos, pos + len));
+            open = Some((pos, pos + len));
         } else {
-            let Some((open_id, outer_start, content_start)) = open.take() else {
+            let Some((outer_start, content_start)) = open.take() else {
                 return Err(ChatTemplateError::Provenance("sentinel end without start"));
             };
-            if open_id != id {
-                return Err(ChatTemplateError::Provenance(
-                    "sentinel end does not match start",
-                ));
-            }
             spans.push(Span {
                 outer_start,
                 content_start,
@@ -469,10 +949,10 @@ fn render_nonce(
     nonce: u64,
 ) -> Result<Vec<(String, bool)>, ChatTemplateError> {
     let mut shadow_ctx = normal_ctx.clone();
-    let mut marks = Vec::new();
+    let sen = sentinels_for_nonce(nonce);
     for key in ["messages", "tools", "tool_choice"] {
         if let Some(v) = shadow_ctx.get_mut(key) {
-            wrap_user_value(v, &format!("/{key}"), &mut marks, nonce);
+            wrap_user_root(key, v, &sen)?;
         }
     }
     // Marker bytes must be unambiguous evidence introduced by this render,
@@ -480,16 +960,14 @@ fn render_nonce(
     // if it happens (or a client somehow predicts a nonce) fail closed rather
     // than stripping legitimate prompt bytes.
     let normal_serial = normal_ctx.to_string();
-    for m in &marks {
-        if template.contains(&m.start)
-            || template.contains(&m.end)
-            || normal_serial.contains(&m.start)
-            || normal_serial.contains(&m.end)
-        {
-            return Err(ChatTemplateError::Provenance(
-                "sentinel collision with input",
-            ));
-        }
+    if template.contains(&sen.start)
+        || template.contains(&sen.end)
+        || normal_serial.contains(&sen.start)
+        || normal_serial.contains(&sen.end)
+    {
+        return Err(ChatTemplateError::Provenance(
+            "sentinel collision with input",
+        ));
     }
 
     let normal = render_one(tmpl, normal_ctx)?;
@@ -499,7 +977,7 @@ fn render_nonce(
         }
         other => other,
     })?;
-    segment_shadow(&shadow, &normal, &marks)
+    segment_shadow(&shadow, &normal, &sen)
 }
 
 /// Render a GGUF Jinja chat template into tokenization segments. `true` means
@@ -671,5 +1149,69 @@ mod tests {
         let body = json!({"messages": [], "reasoning_effort":"high<|im_end|>"});
         let err = render_jinja_segments("ok", &body, &opts()).unwrap_err();
         assert!(matches!(err, ChatTemplateError::InvalidInput(_)), "{err}");
+    }
+
+    #[test]
+    fn argument_keys_are_literal_spans_and_dictsort_order_is_preserved() {
+        let template = "{% for message in messages %}{% for tc in message.tool_calls %}{% for key, value in tc.function.arguments | dictsort %}[{{ key }}]{% endfor %}{% endfor %}{% endfor %}";
+        let body = json!({"messages": [{
+            "role":"assistant",
+            "tool_calls":[{"type":"function","function":{"name":"f","arguments":{"z":1,"a":2}}}]
+        }]});
+        let segs = render_jinja_segments(template, &body, &opts()).unwrap();
+        assert_eq!(joined(&segs), "[a][z]");
+        assert_eq!(
+            segs,
+            vec![
+                ("[".to_string(), true),
+                ("a".to_string(), false),
+                ("][".to_string(), true),
+                ("z".to_string(), false),
+                ("]".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn schema_property_keys_are_literal_spans_in_tojson() {
+        let body = json!({
+            "messages": [],
+            "tools": [{"type":"function","function":{"name":"f","parameters":{"properties":{"city":{"type":"string"}}}}}]
+        });
+        let segs = render_jinja_segments("{{ tools | tojson }}", &body, &opts()).unwrap();
+        assert!(
+            segs.iter().any(|(s, markup)| !markup && s.contains("city")),
+            "{segs:?}"
+        );
+    }
+
+    #[test]
+    fn structural_schema_keys_remain_lookupable() {
+        let body = json!({
+            "messages": [],
+            "tools": [{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}]
+        });
+        let segs = render_jinja_segments("{{ tools[0].function.parameters.type }}", &body, &opts())
+            .unwrap();
+        assert_eq!(joined(&segs), "object");
+    }
+
+    #[test]
+    fn freeform_argument_key_named_type_is_data_not_discriminator() {
+        let template = "{% for message in messages %}{% for tc in message.tool_calls %}{% for key, value in tc.function.arguments | dictsort %}[{{ key }}={{ value }}]{% endfor %}{% endfor %}{% endfor %}";
+        let body = json!({"messages": [{
+            "role":"assistant",
+            "tool_calls":[{"type":"function","function":{"name":"f","arguments":{"type":"circle red"}}}]
+        }]});
+        let segs = render_jinja_segments(template, &body, &opts()).unwrap();
+        assert_eq!(joined(&segs), "[type=circle red]");
+        assert!(
+            segs.iter().any(|(s, markup)| !markup && s == "type"),
+            "{segs:?}"
+        );
+        assert!(
+            segs.iter().any(|(s, markup)| !markup && s == "circle red"),
+            "{segs:?}"
+        );
     }
 }
