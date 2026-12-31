@@ -5,10 +5,21 @@ use onyxine::engine::Engine;
 use onyxine::model::Model;
 use onyxine::sample::GenParams;
 use onyxine::test_util::{tiny_moe_gguf, tiny_moe_gguf_typed};
+use std::sync::Mutex;
 
+// Both tests mutate the process-wide MOE_COPY/MOE_ZC mode while the Rust test
+// harness runs them concurrently. Serialize the whole test bodies: Engine
+// construction caches the mode, but a concurrent removal before construction
+// is enough to turn the copy-tier assertions into flaky zero-copy behavior.
+static MOE_MODE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_moe_mode_env() -> std::sync::MutexGuard<'static, ()> {
+    MOE_MODE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[test]
 fn synthetic_moe_forward_and_tier() {
+    let _env_guard = lock_moe_mode_env();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("moe.gguf");
     std::fs::write(&path, tiny_moe_gguf()).unwrap();
@@ -47,6 +58,7 @@ fn synthetic_moe_forward_and_tier() {
 
 #[test]
 fn synthetic_moe_q2k_end_to_end() {
+    let _env_guard = lock_moe_mode_env();
     // Q2_K quantized experts through the whole engine on the zero-copy path
     // (the production configuration for RAM-resident MoE): GGUF load, mmap
     // expert compute in both single and batched prefill forwards.
