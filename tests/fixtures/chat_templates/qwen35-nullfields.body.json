@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":null,"reasoning_content":null},{"role":"user","content":"next"}]}

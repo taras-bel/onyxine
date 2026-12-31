@@ -185,15 +185,11 @@ pub fn load(
             // The GUI itself talks to /v1/completions with client-rendered
             // prompts, so this flag never affects the GUI's own rendering —
             // but external OpenAI clients (IDE integrations) hit
-            // /v1/chat/completions where the server renders, and plain
-            // concatenation destroys the turn structure of chatml-family
-            // models there. Pass the model family's template through when the
-            // server knows it; anything else keeps the old plain default.
+            // /v1/chat/completions where the server renders. Auto lets the
+            // server use the GGUF's real Jinja template (with family fallback)
+            // instead of destroying turn structure through plain concatenation.
             "--chat-template",
-            match arch.split('|').next().unwrap_or("plain") {
-                "chatml" | "qwen4" | "qwen" => "chatml",
-                _ => "plain",
-            },
+            "auto",
             // T5-02: the server no longer ships permissive CORS — the Tauri
             // webview is a cross-origin client and must be named explicitly.
             // Windows WebView2 uses http://tauri.localhost; the custom

@@ -1,0 +1,1 @@
+{"messages":[{"role":"system","content":"rules é"},{"role":"user","content":"line1\nline2\té😀\u0001end <|im_end|>"},{"role":"assistant","content":"ответ 😀"}]}

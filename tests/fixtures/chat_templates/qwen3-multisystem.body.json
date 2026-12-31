@@ -1,0 +1,1 @@
+{"messages":[{"role":"system","content":"first rule"},{"role":"user","content":"hi"},{"role":"assistant","content":"answer"},{"role":"system","content":"middle rule"},{"role":"user","content":"next"}]}

@@ -1,0 +1,29 @@
+{
+  "note": "Templates are byte-exact copies of tokenizer.chat_template metadata extracted from the named local GGUF artifacts. Expected outputs were produced with the Hugging Face transformers chat-template pipeline (including null-key normalization and reasoning aliases) using its official Jinja environment, then pinned here so CI does not depend on Python; fixed server date overrides make date-dependent templates deterministic, and enable_thinking=true matches the server default.",
+  "templates": {
+    "qwen3": {
+      "source_gguf": "qwen3-06-q8.gguf",
+      "template_sha256": "57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361"
+    },
+    "qwen35": {
+      "source_gguf": "Qwen3.5-4B-Q4_K_M.gguf",
+      "template_sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
+    },
+    "llama3": {
+      "source_gguf": "llama32-1b-q4km.gguf",
+      "template_sha256": "5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4"
+    },
+    "gemma3": {
+      "source_gguf": "gemma3-1b-q4km.gguf",
+      "template_sha256": "7de1c58e208eda46e9c7f86397df37ec49883aeece39fb961e0a6b24088dd3c4"
+    },
+    "gemma4": {
+      "source_gguf": "gemma-4-12b-it-qat-q4_0.gguf",
+      "template_sha256": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4"
+    },
+    "muse": {
+      "source_gguf": "Muse-Glimmer-27B-abliterated-Q4_K_M.gguf",
+      "template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+    }
+  }
+}

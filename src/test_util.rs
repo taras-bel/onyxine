@@ -393,7 +393,37 @@ pub fn tiny_moe_gguf() -> Vec<u8> {
 /// `expert_type` 0 keeps experts f32; otherwise the ggml type id (e.g. 10 for
 /// Q2_K). Quantized experts require 256-wide dims.
 pub fn tiny_moe_gguf_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8> {
+    tiny_moe_gguf_typed_chat(embd, ffn, expert_type, None)
+}
+
+/// Full tiny engine fixture with embedded `tokenizer.chat_template`. The
+/// model tensors/tokenizer are the same as tiny_moe_gguf; only one metadata
+/// entry is added, so serve-path tests can exercise the real GGUF→server
+/// resolution path rather than a hand-constructed Renderer object.
+pub fn tiny_moe_gguf_with_chat_template(template: &str) -> Vec<u8> {
+    tiny_moe_gguf_typed_chat(8, 16, 0, Some(template))
+}
+
+/// Tiny fixture variant whose highest-logit generated id is the control
+/// string `<|im_end|>` instead of plain text `e`. Tensor shapes and vocab
+/// width are identical, while deterministic zero/one weights make that id the
+/// greedy argmax, so server tests prove end-of-turn handling without relying
+/// on a real model download.
+pub fn tiny_moe_gguf_with_im_end() -> Vec<u8> {
+    tiny_moe_gguf_typed_chat_stop(8, 16, 0, None, true)
+}
+
+fn tiny_moe_gguf_typed_chat(embd: usize, ffn: usize, expert_type: u32, chat_template: Option<&str>) -> Vec<u8> {
+    tiny_moe_gguf_typed_chat_stop(embd, ffn, expert_type, chat_template, false)
+}
+
+fn tiny_moe_gguf_typed_chat_stop(embd: usize, ffn: usize, expert_type: u32, chat_template: Option<&str>, im_end_token: bool) -> Vec<u8> {
     let vocab = 8usize;
+    let token_strings = if im_end_token {
+        ["<unk>", "<s>", "</s>", "a", "b", "c", "d", "<|im_end|>"]
+    } else {
+        ["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"]
+    };
     let experts = 4usize;
     let tensors = vec![
         T { name: "token_embd.weight", dims: vec![embd as u64, vocab as u64] },
@@ -414,7 +444,7 @@ pub fn tiny_moe_gguf_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8>
     w.u32(0x4655_4747);
     w.u32(3);
     w.u64(tensors.len() as u64);
-    w.u64(17);
+    w.u64(if chat_template.is_some() { 18 } else { 17 });
     w.kv_str("general.architecture", "llama");
     w.kv_u32("llama.block_count", 1);
     w.kv_u32("llama.embedding_length", embd as u32);
@@ -427,11 +457,14 @@ pub fn tiny_moe_gguf_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8>
     w.kv_f32("llama.rope.freq_base", 10_000.0);
     w.kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
     w.kv_str("tokenizer.ggml.model", "llama");
-    w.kv_str_array("tokenizer.ggml.tokens", &["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"]);
+    w.kv_str_array("tokenizer.ggml.tokens", &token_strings);
     w.kv_f32_array("tokenizer.ggml.scores", &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
     w.kv_bool("tokenizer.ggml.add_space_prefix", false);
     w.kv_u32("tokenizer.ggml.bos_token_id", 1);
     w.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    if let Some(template) = chat_template {
+        w.kv_str("tokenizer.chat_template", template);
+    }
 
     for t in &tensors {
         w.string(t.name);
@@ -474,7 +507,7 @@ pub fn tiny_moe_gguf_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8>
     w2.u32(0x4655_4747);
     w2.u32(3);
     w2.u64(tensors.len() as u64);
-    w2.u64(17);
+    w2.u64(if chat_template.is_some() { 18 } else { 17 });
     w2.kv_str("general.architecture", "llama");
     w2.kv_u32("llama.block_count", 1);
     w2.kv_u32("llama.embedding_length", embd as u32);
@@ -487,11 +520,14 @@ pub fn tiny_moe_gguf_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8>
     w2.kv_f32("llama.rope.freq_base", 10_000.0);
     w2.kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
     w2.kv_str("tokenizer.ggml.model", "llama");
-    w2.kv_str_array("tokenizer.ggml.tokens", &["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"]);
+    w2.kv_str_array("tokenizer.ggml.tokens", &token_strings);
     w2.kv_f32_array("tokenizer.ggml.scores", &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
     w2.kv_bool("tokenizer.ggml.add_space_prefix", false);
     w2.kv_u32("tokenizer.ggml.bos_token_id", 1);
     w2.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    if let Some(template) = chat_template {
+        w2.kv_str("tokenizer.chat_template", template);
+    }
     let ttype = |name: &str| -> u32 {
         if expert_type != 0 && name.contains("_exps.weight") {
             expert_type
@@ -537,6 +573,20 @@ pub fn tiny_moe_gguf_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8>
                     0 => 2.0,
                     1 => 1.5,
                     _ => -1.0,
+                }
+            } else if im_end_token {
+                match t.name {
+                    // Positive identical embeddings make the residual stream
+                    // deterministic. Zero attention/FFN outputs preserve it,
+                    // and the LM head then makes id 7 (`<|im_end|>`) the
+                    // argmax for every position and prompt.
+                    "token_embd.weight" => 0.5,
+                    "blk.0.attn_q.weight" | "blk.0.attn_k.weight" | "blk.0.attn_v.weight" => 0.0,
+                    "blk.0.ffn_down_exps.weight" => 0.0,
+                    "output.weight" => {
+                        if i / embd as u64 == 7 { 1.0 } else { 0.0 }
+                    }
+                    _ => next(),
                 }
             } else {
                 next()
@@ -604,4 +654,77 @@ mod tests {
         assert!(!try_acquire(&lock_path).unwrap(), "live holder must block");
         let _ = std::fs::remove_file(&lock_path);
     }
+}
+
+/// Minimal metadata-only GGUF whose tokenizer/family fields can be varied.
+/// Server fallback-resolution tests use this to exercise `auto` without
+/// multi-GB model fixtures.
+pub fn tiny_tokenizer_gguf_with_family(
+    arch: &str,
+    tokenizer_model: &str,
+    pre: Option<&str>,
+    chat_template: Option<&str>,
+) -> Vec<u8> {
+    tiny_tokenizer_gguf_with_family_bos(arch, tokenizer_model, pre, chat_template, None)
+}
+
+/// Variant with explicit add_bos metadata for CLI/template ownership tests.
+pub fn tiny_tokenizer_gguf_with_family_add_bos(
+    arch: &str,
+    tokenizer_model: &str,
+    pre: Option<&str>,
+    chat_template: Option<&str>,
+    add_bos: bool,
+) -> Vec<u8> {
+    tiny_tokenizer_gguf_with_family_bos(arch, tokenizer_model, pre, chat_template, Some(add_bos))
+}
+
+fn tiny_tokenizer_gguf_with_family_bos(
+    arch: &str,
+    tokenizer_model: &str,
+    pre: Option<&str>,
+    chat_template: Option<&str>,
+    add_bos: Option<bool>,
+) -> Vec<u8> {
+    let mut count = 7u64;
+    if pre.is_some() {
+        count += 1;
+    }
+    if chat_template.is_some() {
+        count += 1;
+    }
+    if add_bos.is_some() {
+        count += 1;
+    }
+    let mut w = W::new();
+    w.u32(0x4655_4747);
+    w.u32(3);
+    w.u64(0); // tensors
+    w.u64(count);
+    w.kv_str("general.architecture", arch);
+    w.kv_str("tokenizer.ggml.model", tokenizer_model);
+    if let Some(pre) = pre {
+        w.kv_str("tokenizer.ggml.pre", pre);
+    }
+    w.kv_str_array("tokenizer.ggml.tokens", &["<unk>", "<|bos|>", "</s>", "<|im_start|>", "<|im_end|>", "a", "b", "c", "<|endoftext|>"]);
+    w.kv_f32_array("tokenizer.ggml.scores", &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]);
+    w.kv_bool("tokenizer.ggml.add_space_prefix", false);
+    w.kv_u32("tokenizer.ggml.bos_token_id", 1);
+    w.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    if let Some(add_bos) = add_bos {
+        w.kv_bool("tokenizer.ggml.add_bos_token", add_bos);
+    }
+    if let Some(template) = chat_template {
+        w.kv_str("tokenizer.chat_template", template);
+    }
+    let data_start = (w.buf.len() + 31) / 32 * 32;
+    w.buf.resize(data_start, 0);
+    w.buf
+}
+
+/// Minimal metadata-only GGUF with a tokenizer and one Jinja chat template.
+/// Server template-resolution tests use this instead of a multi-GB fixture;
+/// zero tensors are valid for metadata/tokenizer-only parsing.
+pub fn tiny_tokenizer_gguf_with_chat_template(template: &str) -> Vec<u8> {
+    tiny_tokenizer_gguf_with_family("llama", "llama", None, Some(template))
 }

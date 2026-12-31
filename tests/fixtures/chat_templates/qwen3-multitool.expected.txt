@@ -1,0 +1,36 @@
+<|im_start|>system
+You are precise.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "units": {"type": "string", "enum": ["c", "f"]}, "nested": {"type": "object"}}, "required": ["city"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+weather in two cities?<|im_end|>
+<|im_start|>assistant
+I will check both.
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Paris", "nested": {"x": [1, 2.5, true, null], "s": "é😀"}, "units": "c"}}
+</tool_call>
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "London", "units": "f"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+sunny
+</tool_response>
+<tool_response>
+rainy
+</tool_response><|im_end|>
+<|im_start|>user
+thanks<|im_end|>
+<|im_start|>assistant

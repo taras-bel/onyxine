@@ -1,5 +1,6 @@
 # Repo convention is LF (83/85 source files). Python text-mode writes on
 # Windows silently convert to CRLF — pin the endings so diffs stay readable.
+.gitattributes text eol=lf
 *.rs   text eol=lf
 *.md   text eol=lf
 *.toml text eol=lf
@@ -7,3 +8,10 @@
 *.cuh  text eol=lf
 *.h    text eol=lf
 *.py   text eol=lf
+*.json text eol=lf
+*.txt  text eol=lf
+# Chat templates and their byte-exact expected outputs are whitespace-sensitive.
+*.jinja text eol=lf
+# llama3's official assistant opener legitimately ends in a blank line;
+# whitespace lint must not corrupt byte-exact goldens.
+tests/fixtures/chat_templates/*.expected.txt whitespace=-blank-at-eof

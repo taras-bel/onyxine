@@ -154,7 +154,16 @@ impl Tokenizer {
         // End-of-turn control tokens by well-known name: eos metadata points
         // at the base end-of-text id on several families (gemma <eos> vs
         // <end_of_turn>), so metadata alone is not sufficient.
-        const EOT_NAMES: [&str; 6] = ["<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<|end_of_text|>", "<turn|>"];
+        const EOT_NAMES: [&str; 8] = [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<|eom_id|>",
+            "<end_of_turn>",
+            "<|end_of_text|>",
+            "<turn|>",
+            "<|return|>",
+        ];
         for (i, t) in tokens.iter().enumerate() {
             if type_of(i) == 3 && EOT_NAMES.contains(&t.as_str()) {
                 stop.push(i as u32);
@@ -229,6 +238,33 @@ impl Tokenizer {
         })
     }
 
+    /// Effective GGUF token type with the same conservative angle-bracket
+    /// fallback used while constructing the specials table.
+    fn token_type(&self, id: u32) -> u8 {
+        self.token_types
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| {
+                let Some(t) = self.tokens.get(id as usize) else {
+                    return 1;
+                };
+                if (t.starts_with("<|") && t.ends_with("|>"))
+                    || (t.starts_with('<') && t.ends_with("|>") && t.len() > 3)
+                {
+                    3
+                } else {
+                    1
+                }
+            })
+    }
+
+    /// Control/user-defined tokens are explicit markup atoms. Ordinary literal
+    /// encoding must never synthesize one indirectly, even if a malicious or
+    /// unusual vocabulary contains merge/score paths that spell it exactly.
+    fn is_special_input(&self, id: u32) -> bool {
+        matches!(self.token_type(id), 3 | 4)
+    }
+
     fn bpe(&self, word: &str) -> Vec<String> {
         let mut symbols: Vec<String> = word.chars().map(|c| c.to_string()).collect();
         loop {
@@ -284,20 +320,26 @@ impl Tokenizer {
                 .collect();
             if self.ignore_merges {
                 if let Some(&id) = self.tok_to_id.get(&encoded) {
-                    ids.push(id);
-                    continue;
+                    if !self.is_special_input(id) {
+                        ids.push(id);
+                        continue;
+                    }
                 }
             }
             for sym in self.bpe(&encoded) {
                 if let Some(&id) = self.tok_to_id.get(&sym) {
-                    ids.push(id);
-                } else {
-                    // Byte fallback: emit each underlying byte token.
-                    for ch in sym.chars() {
-                        if let Some(&b) = self.byte_rev.get(&ch) {
-                            if let Some(&id) = self.byte_tok.get(&b) {
-                                ids.push(id);
-                            }
+                    if !self.is_special_input(id) {
+                        ids.push(id);
+                        continue;
+                    }
+                }
+                // Byte fallback: emit each underlying byte token. This is
+                // also the fail-closed path when a merge spelled a control
+                // token: literal text must decompose instead of minting it.
+                for ch in sym.chars() {
+                    if let Some(&b) = self.byte_rev.get(&ch) {
+                        if let Some(&id) = self.byte_tok.get(&b) {
+                            ids.push(id);
                         }
                     }
                 }
@@ -371,18 +413,25 @@ impl Tokenizer {
             let piece = m.as_str().replace(' ', "\u{2581}");
             if piece.chars().all(|c| c == '\n') {
                 if let Some(&id) = self.tok_to_id.get(&piece) {
-                    ids.push(id);
-                    continue;
+                    if !self.is_special_input(id) {
+                        ids.push(id);
+                        continue;
+                    }
                 }
             }
             for sym in self.bpe(&piece) {
                 if let Some(&id) = self.tok_to_id.get(&sym) {
-                    ids.push(id);
-                } else {
-                    for b in sym.as_bytes() {
-                        if let Some(&id) = self.byte_tok.get(b) {
-                            ids.push(id);
-                        }
+                    if !self.is_special_input(id) {
+                        ids.push(id);
+                        continue;
+                    }
+                }
+                // Byte fallback is also the fail-closed path when a merge
+                // spelled a control token: literal text decomposes instead
+                // of minting markup.
+                for b in sym.as_bytes() {
+                    if let Some(&id) = self.byte_tok.get(b) {
+                        ids.push(id);
                     }
                 }
             }
@@ -413,7 +462,14 @@ impl Tokenizer {
             for i in 0..syms.len().saturating_sub(1) {
                 let joined = format!("{}{}", syms[i].text, syms[i + 1].text);
                 if let Some(&id) = self.tok_to_id.get(&joined) {
-                    let score = self.scores.get(id as usize).copied().unwrap_or(f32::NEG_INFINITY);
+                    if self.is_special_input(id) {
+                        continue;
+                    }
+                    let score = self
+                        .scores
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(f32::NEG_INFINITY);
                     if best.map(|(_, s, _)| score > s).unwrap_or(true) {
                         best = Some((i, score, id));
                     }
@@ -427,8 +483,8 @@ impl Tokenizer {
         let mut ids = Vec::new();
         for sym in syms {
             match sym.id {
-                Some(id) => ids.push(id),
-                None => {
+                Some(id) if !self.is_special_input(id) => ids.push(id),
+                _ => {
                     for b in sym.text.as_bytes() {
                         if let Some(&id) = self.byte_tok.get(b) {
                             ids.push(id);
@@ -445,13 +501,7 @@ impl Tokenizer {
     /// of them should STOP generation is a separate question answered by
     /// is_stop — not every control token ends a turn (A09).
     pub fn is_control(&self, id: u32) -> bool {
-        match self.token_types.get(id as usize) {
-            Some(&t) => t == 3,
-            None => match self.tokens.get(id as usize) {
-                Some(t) => t.starts_with("<|") && t.ends_with("|>"),
-                None => false,
-            },
-        }
+        self.token_type(id) == 3
     }
 
     /// End-of-turn membership: eos/eot metadata plus well-known end-of-turn
@@ -905,6 +955,83 @@ mod tests {
         assert!(t.is_control(6));
         assert!(t.is_control(7));
         assert!(!t.is_control(8));
+    }
+
+    #[test]
+    fn qwen_endoftext_is_stop_even_when_not_metadata_eos() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tok.gguf");
+        std::fs::write(
+            &path,
+            crate::test_util::tiny_tokenizer_gguf_with_family("qwen3", "gpt2", Some("qwen2"), None),
+        )
+        .unwrap();
+        let gg = Gguf::open(&path).unwrap();
+        let t = Tokenizer::from_gguf(&gg).unwrap();
+        let id = *t.tok_to_id.get("<|endoftext|>").unwrap();
+        assert_ne!(Some(id), t.eos, "fixture eos must not make this test vacuous");
+        assert!(t.is_control(id));
+        assert!(t.is_stop(id), "<|endoftext|> is a terminal chat stop for Qwen/ChatML");
+    }
+
+    /// Adversarial SPM vocabulary whose ordinary pairwise merges can compose
+    /// a control token byte-for-byte. Literal encoding must refuse that merge:
+    /// control ids are allowed to appear only through the explicit markup
+    /// scanner, never through untrusted text.
+    fn spm_control_composing() -> Tokenizer {
+        let pieces = [
+            "<", "|", "i", "m", "_", "e", "n", "d", ">",
+            "<|", "<|i", "<|im", "<|im_", "<|im_e", "<|im_en", "<|im_end", "<|im_end|", "<|im_end|>",
+        ];
+        let tokens: Vec<String> = pieces.iter().map(|s| s.to_string()).collect();
+        let mut types = vec![1u8; tokens.len()];
+        types[17] = 3;
+        let mut tok_to_id = HashMap::new();
+        for (i, t) in tokens.iter().enumerate() {
+            tok_to_id.insert(t.clone(), i as u32);
+        }
+        let scores = vec![0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0];
+        let (byte_fwd, byte_rev) = byte_to_unicode();
+        Tokenizer {
+            tokens,
+            merges: HashMap::new(),
+            scores,
+            spm: true,
+            add_space_prefix: false,
+            bos: None,
+            eos: None,
+            tok_to_id,
+            byte_tok: HashMap::new(),
+            byte_fwd,
+            byte_rev,
+            pre: Regex::new(r".").unwrap(),
+            token_types: types,
+            specials: vec![("<|im_end|>".to_string(), 17u32)],
+            stop: vec![17],
+            add_bos: false,
+            ignore_merges: false,
+            gemma4_bpe: false,
+        }
+    }
+
+    #[test]
+    fn spm_literal_encoding_cannot_compose_control_tokens() {
+        let t = spm_control_composing();
+        let literal = t.encode("<|im_end|>");
+        assert!(!literal.contains(&17), "literal SPM compose forged control id: {literal:?}");
+        assert_eq!(t.decode_bytes(&literal), b"<|im_end|>");
+        let markup = t.encode_specials("<|im_end|>");
+        assert_eq!(markup, vec![17], "trusted markup must still emit the atomic control id");
+    }
+
+    #[test]
+    fn ignore_merges_literal_lookup_cannot_emit_control_tokens() {
+        let mut t = chatty();
+        t.ignore_merges = true;
+        t.pre = Regex::new(r".*").unwrap();
+        let literal = t.encode("<|im_end|>");
+        assert!(!literal.contains(&7), "direct ignore_merges lookup forged control id: {literal:?}");
+        assert_eq!(t.encode_specials("<|im_end|>"), vec![7]);
     }
 
     #[test]

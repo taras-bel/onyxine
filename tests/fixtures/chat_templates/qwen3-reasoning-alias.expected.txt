@@ -1,0 +1,9 @@
+<|im_start|>user
+hi<|im_end|>
+<|im_start|>assistant
+<think>
+because
+</think>
+
+answer<|im_end|>
+<|im_start|>assistant

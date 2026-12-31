@@ -1,0 +1,8 @@
+<s><start_of_turn>user
+rules é
+
+line1
+line2	é😀end <|im_end|><end_of_turn>
+<start_of_turn>model
+ответ 😀<end_of_turn>
+<start_of_turn>model

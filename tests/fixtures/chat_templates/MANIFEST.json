@@ -1,0 +1,92 @@
+[
+  {
+    "name": "qwen3-multitool",
+    "template": "qwen3",
+    "case": "multitool",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 1189,
+    "expected_bytes": 1193
+  },
+  {
+    "name": "qwen35-multitool",
+    "template": "qwen35",
+    "case": "multitool",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 1803,
+    "expected_bytes": 1807
+  },
+  {
+    "name": "llama3-toolcontent",
+    "template": "llama3",
+    "case": "toolcontent",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 1028,
+    "expected_bytes": 1028
+  },
+  {
+    "name": "gemma3-unicode",
+    "template": "gemma3",
+    "case": "unicode",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 138,
+    "expected_bytes": 151
+  },
+  {
+    "name": "gemma3-parts",
+    "template": "gemma3",
+    "case": "parts",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 127,
+    "expected_bytes": 127
+  },
+  {
+    "name": "gemma4-multitool",
+    "template": "gemma4",
+    "case": "multitool",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 807,
+    "expected_bytes": 811
+  },
+  {
+    "name": "muse-multitool",
+    "template": "muse",
+    "case": "multitool",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 3904,
+    "expected_bytes": 3908
+  },
+  {
+    "name": "qwen3-multisystem",
+    "template": "qwen3",
+    "case": "multisystem",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 204,
+    "expected_bytes": 204
+  },
+  {
+    "name": "qwen35-nullfields",
+    "template": "qwen35",
+    "case": "nullfields",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 125,
+    "expected_bytes": 125
+  },
+  {
+    "name": "qwen3-reasoning-alias",
+    "template": "qwen3",
+    "case": "reasoning-alias",
+    "date_string": "01 Jan 2000",
+    "current_date": "2000-01-01",
+    "expected_chars": 117,
+    "expected_bytes": 117
+  }
+]
