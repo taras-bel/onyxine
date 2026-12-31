@@ -5904,7 +5904,15 @@ fn unique_id(prefix: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    format!("{prefix}-{:x}{:x}", nanos, CTR.fetch_add(1, Ordering::Relaxed))
+    // OpenAI tool-call ids carry 24+ hex characters of entropy; the counter
+    // is fixed-width so cross-process restarts cannot collide with in-flight
+    // clients, and the random half covers nanos-resolution collisions.
+    format!(
+        "{prefix}-{:x}{:08x}{:016x}",
+        nanos,
+        CTR.fetch_add(1, Ordering::Relaxed),
+        rand::random::<u64>()
+    )
 }
 
 /// Admission control (A11): reserve budget for one request's prompt tokens,
@@ -8509,6 +8517,16 @@ mod t511_tests {
                 assert!(!is_markup, "round-tripped client data must stay literal: {segs:?}");
             }
         }
+    }
+
+    #[test]
+    fn tool_call_ids_carry_openai_length_hex() {
+        let id = unique_id("call");
+        let hex_part = id.strip_prefix("call-").expect("prefix");
+        assert!(
+            hex_part.len() >= 24 && hex_part.chars().all(|c| c.is_ascii_hexdigit()),
+            "T5-08 spec: call ids carry >= 24 hex chars of entropy: {id}"
+        );
     }
 
     #[test]
