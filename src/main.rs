@@ -5300,6 +5300,86 @@ fn q4_drive(
     Ok((reused + nprefill, generated, finish, reused))
 }
 
+/// One-shot tool-call extraction for non-streaming responses. Inactive
+/// (no tools in the request) means the bytes pass through untouched:
+/// activating the parser opportunistically would misclassify source code or
+/// markup discussion as invocations — the false-positive class the spec
+/// forbids. When calls are present, padding-only content collapses to null
+/// because whitespace around the blocks is framing, not an answer.
+fn shape_tool_call_message(
+    text: &str,
+    active: bool,
+) -> (Option<String>, Vec<onyxine::toolcall::ParsedToolCall>) {
+    if !active {
+        return (Some(text.to_string()), Vec::new());
+    }
+    let mut parser = onyxine::toolcall::ToolCallParser::new();
+    let mut events = parser.feed(text);
+    events.extend(parser.finish());
+    let mut content = String::new();
+    let mut calls = Vec::new();
+    for ev in events {
+        match ev {
+            onyxine::toolcall::ToolCallEvent::Content(c) => content.push_str(&c),
+            onyxine::toolcall::ToolCallEvent::ToolCall(call) => calls.push(call),
+        }
+    }
+    if !calls.is_empty() && content.trim().is_empty() {
+        return (None, calls);
+    }
+    (Some(content), calls)
+}
+
+/// finish_reason policy: a length truncation is always reported as length —
+/// the output is incomplete and the client must not act on it as a finished
+/// tool exchange. Otherwise completed calls flip stop to tool_calls.
+fn tool_finish_reason(base: &str, n_calls: usize) -> String {
+    if base == "length" || n_calls == 0 {
+        base.to_string()
+    } else {
+        "tool_calls".to_string()
+    }
+}
+
+/// OpenAI wire shape for one parsed call. arguments is already a compact
+/// JSON object serialization produced by the validated parser.
+fn openai_tool_calls_json(calls: &[onyxine::toolcall::ParsedToolCall]) -> serde_json::Value {
+    serde_json::Value::Array(
+        calls
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": unique_id("call"),
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments},
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Build the chat message object shared by the non-streaming servers:
+/// content null when calls carry the whole answer, tool_calls only when
+/// present — the keys OpenAI clients branch on.
+fn shaped_message_json(
+    content: Option<String>,
+    reasoning: Option<&str>,
+    calls: &[onyxine::toolcall::ParsedToolCall],
+) -> serde_json::Value {
+    let mut msg = serde_json::json!({"role": "assistant"});
+    match content {
+        Some(c) => msg["content"] = serde_json::Value::String(c),
+        None => msg["content"] = serde_json::Value::Null,
+    }
+    if let Some(r) = reasoning {
+        msg["reasoning_content"] = serde_json::Value::String(r.to_string());
+    }
+    if !calls.is_empty() {
+        msg["tool_calls"] = openai_tool_calls_json(calls);
+    }
+    msg
+}
+
 async fn q4_run_request(
     state: Q4ServerState,
     segments: Vec<(String, bool)>,
@@ -5310,6 +5390,7 @@ async fn q4_run_request(
     include_usage: bool,
     session_key: String,
     rendered_by_gguf_jinja: bool,
+    tools_active: bool,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
@@ -5394,6 +5475,9 @@ async fn q4_run_request(
         }
         let (pt, ct, cached) = usage;
         let body = if chat {
+            let (content, calls) = shape_tool_call_message(&text, tools_active);
+            let finish = tool_finish_reason(&finish, calls.len());
+            let message = shaped_message_json(content, None, &calls);
             serde_json::json!({
                 "id": unique_id("chatcmpl"),
                 "object": "chat.completion",
@@ -5401,7 +5485,7 @@ async fn q4_run_request(
                 "model": model_id,
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": text},
+                    "message": message,
                     "finish_reason": finish
                 }],
                 "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
@@ -5436,6 +5520,7 @@ async fn q4_run_request(
     // must die with the stream itself (client gone or stream consumed),
     // or every chunk would set the flag on its own drop. It already covered
     // the pre-plan wait above and is moved here without changing ownership.
+    let rx = spawn_tool_stream_transform(rx, tools_active);
     let mut stream_failed = false;
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
         // The reservation lives exactly as long as this stream: SSE end or
@@ -5490,6 +5575,27 @@ async fn q4_run_request(
                 } else {
                     // Strict OpenAI rule: no usage frames unless requested —
                     // strict parsers depend on it.
+                    None
+                }
+            }
+            StreamMsg::ToolCallStart { index, id, name } => {
+                if chat {
+                    let delta = tool_call_start_delta_json(index, &id, &name);
+                    let choices = serde_json::json!([{"index": 0, "delta": delta, "finish_reason": null}]);
+                    Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
+                } else {
+                    // The completions endpoint never activates parsing, so
+                    // this frame cannot exist here — dropping is unreachable
+                    // defense rather than a real path.
+                    None
+                }
+            }
+            StreamMsg::ToolCallArgs { index, args } => {
+                if chat {
+                    let delta = tool_call_args_delta_json(index, &args);
+                    let choices = serde_json::json!([{"index": 0, "delta": delta, "finish_reason": null}]);
+                    Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
+                } else {
                     None
                 }
             }
@@ -5566,7 +5672,7 @@ async fn q4_chat_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja).await
+    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja, effective_tools_active(&body)).await
 }
 
 async fn q4_completions(
@@ -5599,7 +5705,7 @@ async fn q4_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key, rendered_by_gguf_jinja).await
+    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key, rendered_by_gguf_jinja, false).await
 }
 
 async fn chat_completions(
@@ -5631,26 +5737,32 @@ async fn chat_completions(
             .and_then(|v| v.get("include_usage"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        return stream_completion(state, segments, params, model_id, true, include_usage, rendered_by_gguf_jinja);
+        return stream_completion(state, segments, params, model_id, true, include_usage, rendered_by_gguf_jinja, effective_tools_active(&body));
     }
     let ids = match prepare_ids(&state, &segments, params.max_tokens, rendered_by_gguf_jinja) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let tools_active = effective_tools_active(&body);
     match complete(state, ids, params).await {
-        Ok((text, reasoning, pt, ct, finish, cached)) => axum::Json(serde_json::json!({
-            "id": unique_id("chatcmpl"),
-            "object": "chat.completion",
-            "created": now_secs(),
-            "model": model_id,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": text, "reasoning_content": reasoning},
-                "finish_reason": finish
-            }],
-            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
-        }))
-        .into_response(),
+        Ok((text, reasoning, pt, ct, finish, cached)) => {
+            let (content, calls) = shape_tool_call_message(&text, tools_active);
+            let finish = tool_finish_reason(&finish, calls.len());
+            let message = shaped_message_json(content, Some(&reasoning), &calls);
+            axum::Json(serde_json::json!({
+                "id": unique_id("chatcmpl"),
+                "object": "chat.completion",
+                "created": now_secs(),
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": finish
+                }],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
+            }))
+            .into_response()
+        }
         Err(e) => error_json(&format!("generation failed: {e}")),
     }
 }
@@ -5684,7 +5796,7 @@ async fn completions(
             .and_then(|v| v.get("include_usage"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        return stream_completion(state, segments, params, model_id, false, include_usage, rendered_by_gguf_jinja);
+        return stream_completion(state, segments, params, model_id, false, include_usage, rendered_by_gguf_jinja, false);
     }
     let ids = match prepare_ids(&state, &segments, params.max_tokens, rendered_by_gguf_jinja) {
         Ok(v) => v,
@@ -6302,6 +6414,10 @@ fn render_error_response(err: &RenderPromptError) -> axum::response::Response {
 /// `[]` are the documented no-op shapes; any other type is a client error,
 /// not something to silently improvise around.
 fn extract_tools_array(body: &serde_json::Value) -> Result<Option<Vec<serde_json::Value>>, RenderPromptError> {
+    check_tool_choice(body)?;
+    if tool_choice_is_none(body) {
+        return Ok(None);
+    }
     match body.get("tools") {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Array(a)) if a.is_empty() => Ok(None),
@@ -6310,6 +6426,44 @@ fn extract_tools_array(body: &serde_json::Value) -> Result<Option<Vec<serde_json
             onyxine::chattpl::ChatTemplateError::InvalidInput("/tools must be an array"),
         )),
     }
+}
+
+/// Validate the OpenAI tool_choice value and classify it. `required` and
+/// the named-function form need constrained decoding the engine does not
+/// have yet — they are rejected honestly rather than silently downgraded to
+/// `auto`, because a client asking for a mandatory call and getting free
+/// text is exactly the silent-ignore disease at the semantic level.
+fn check_tool_choice(body: &serde_json::Value) -> Result<(), RenderPromptError> {
+    match body.get("tool_choice") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(v)) if v == "auto" || v == "none" => Ok(()),
+        Some(serde_json::Value::String(v)) if v == "required" => Err(RenderPromptError::ToolsUnsupported(
+            "tool_choice 'required' needs constrained decoding, which is not implemented yet; use 'auto' or 'none'"
+                .to_string(),
+        )),
+        Some(serde_json::Value::String(_)) => Err(RenderPromptError::Template(
+            onyxine::chattpl::ChatTemplateError::InvalidInput("tool_choice must be 'auto', 'none', or a function specifier"),
+        )),
+        Some(serde_json::Value::Object(_)) => Err(RenderPromptError::ToolsUnsupported(
+            "named tool_choice needs constrained decoding, which is not implemented yet; use 'auto' or 'none'"
+                .to_string(),
+        )),
+        Some(_) => Err(RenderPromptError::Template(
+            onyxine::chattpl::ChatTemplateError::InvalidInput("tool_choice must be a string or object"),
+        )),
+    }
+}
+
+fn tool_choice_is_none(body: &serde_json::Value) -> bool {
+    matches!(body.get("tool_choice"), Some(serde_json::Value::String(v)) if v == "none")
+}
+
+/// Parsing/injection activation: tools present AND the client did not ask
+/// for suppression. `none` strips declarations from the prompt entirely —
+/// the model cannot call what it never saw, which is the only honest way to
+/// honor the semantic without constrained decoding.
+fn effective_tools_active(body: &serde_json::Value) -> bool {
+    request_has_tools(body) && !tool_choice_is_none(body)
 }
 
 fn request_has_tools(body: &serde_json::Value) -> bool {
@@ -6337,6 +6491,36 @@ fn qwen_tools_block(tools: &[serde_json::Value]) -> String {
     );
     b
 }
+
+/// Re-serialize an assistant message's tool_calls back into the emission
+/// format, matching the official ChatML-family template logic: newline after
+/// non-empty content or between calls, `function` object unwrapping, string
+/// arguments verbatim (the OpenAI wire form), objects as JSON. Without this
+/// the history round-trip drops the call structure and the model sees tool
+/// responses to questions it never asked — multi-turn tool use unravels.
+fn serialize_history_tool_calls(content: &str, tool_calls: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for (i, call) in tool_calls.iter().enumerate() {
+        let func = call.get("function").unwrap_or(call);
+        let Some(name) = func.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        if (i == 0 && !content.is_empty()) || i > 0 {
+            out.push('\n');
+        }
+        out.push_str("<tool_call>\n{\"name\": \"");
+        out.push_str(name);
+        out.push_str("\", \"arguments\": ");
+        match func.get("arguments") {
+            Some(serde_json::Value::String(a)) => out.push_str(a),
+            Some(other) => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+            None => out.push_str("{}"),
+        }
+        out.push_str("}\n</tool_call>");
+    }
+    out
+}
+
 
 fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(String, bool)>, RenderPromptError> {
     if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
@@ -6390,6 +6574,18 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
                 }
                 system.push_str(&content);
             } else {
+                let content = if matches!(role, ChatRole::Assistant) {
+                    match m.get("tool_calls").and_then(|v| v.as_array()) {
+                        Some(calls) if !calls.is_empty() => {
+                            let mut augmented = content.clone();
+                            augmented.push_str(&serialize_history_tool_calls(&content, calls));
+                            augmented
+                        }
+                        _ => content,
+                    }
+                } else {
+                    content
+                };
                 turns.push((role, content));
             }
         }
@@ -6574,14 +6770,29 @@ fn render_segments_resolved(
         // name textually, so absence of the substring is proof of neglect.
         // Presence is only heuristic (a comment could mention it), but that
         // direction degrades to HF-compatible behavior, never a false reject.
-        if request_has_tools(body) && !gguf_template.source.contains("tools") {
+        if effective_tools_active(body) && !gguf_template.source.contains("tools") {
             return Err(RenderPromptError::ToolsUnsupported(
                 "the model's embedded chat template never references tool declarations; \
                  the model cannot see these tools".to_string(),
             ));
         }
+        check_tool_choice(body)?;
         validate_chat_content(body)?;
         validate_message_roles(body)?;
+        let stripped;
+        let body = if tool_choice_is_none(body) && body.get("tools").is_some() {
+            // The template must see no declarations at all: stripping the key
+            // (not nulling it) matches the `tools is defined` guard shape
+            // official templates use.
+            let mut clone = body.clone();
+            if let Some(obj) = clone.as_object_mut() {
+                obj.remove("tools");
+            }
+            stripped = clone;
+            &stripped
+        } else {
+            body
+        };
         let opts = onyxine::chattpl::JinjaRenderOptions {
             bos_token: gguf_template.bos_token.as_deref(),
             eos_token: gguf_template.eos_token.as_deref(),
@@ -6680,6 +6891,13 @@ async fn complete(
 enum StreamMsg {
     Text(String),
     Reasoning(String),
+    /// A validated tool invocation's opening frame: index within this
+    /// response's call sequence, server-minted id, function name. The wire
+    /// delta carries an empty arguments string exactly like OpenAI.
+    ToolCallStart { index: u32, id: String, name: String },
+    /// Arguments payload for an open call. With the buffered parser this is
+    /// one frame carrying the complete validated JSON object serialization.
+    ToolCallArgs { index: u32, args: String },
     Finish(&'static str),
     /// Token accounting rides its own message so the SSE layer can honor
     /// stream_options.include_usage: the finish chunk and the usage chunk
@@ -6696,6 +6914,139 @@ enum StreamMsg {
     },
     Err(String),
     End,
+}
+
+/// Stateful streaming classifier implementing the T5-08 streaming
+/// contract: when the request carried tool declarations, generated text is
+/// classified by the incremental parser — content flows as Text, completed
+/// invocations become ToolCallStart/ToolCallArgs pairs, and Finish is
+/// rewritten to tool_calls unless generation truncated (length dominates:
+/// the output is incomplete and must not be acted on as a finished exchange).
+/// Inactive means byte-identical passthrough — no opportunistic parsing.
+struct ToolStreamClassifier {
+    parser: onyxine::toolcall::ToolCallParser,
+    active: bool,
+    next_index: u32,
+    any_calls: bool,
+}
+
+impl ToolStreamClassifier {
+    fn new(active: bool) -> Self {
+        Self {
+            parser: onyxine::toolcall::ToolCallParser::new(),
+            active,
+            next_index: 0,
+            any_calls: false,
+        }
+    }
+
+    fn classify(&mut self, msg: StreamMsg) -> Vec<StreamMsg> {
+        if !self.active {
+            return vec![msg];
+        }
+        match msg {
+            StreamMsg::Text(t) => {
+                let mut v = Vec::new();
+                let events = self.parser.feed(&t);
+                self.push_events(events, &mut v);
+                v
+            }
+            // Terminal frames flush the parser first: degradation content of
+            // an unterminated block must precede finish on the wire, never
+            // trail after it where clients have already closed the stream.
+            StreamMsg::Finish(reason) => {
+                let mut v = Vec::new();
+                let events = self.parser.finish();
+                self.push_events(events, &mut v);
+                let rewritten = if self.any_calls && reason != "length" { "tool_calls" } else { reason };
+                v.push(StreamMsg::Finish(rewritten));
+                v
+            }
+            StreamMsg::End => {
+                let mut v = Vec::new();
+                let events = self.parser.finish();
+                self.push_events(events, &mut v);
+                v.push(StreamMsg::End);
+                v
+            }
+            other => vec![other],
+        }
+    }
+
+    /// Emit the message pair for each completed call: opening frame then the
+    /// arguments payload, with monotonically increasing per-response indices.
+    fn push_events(&mut self, events: Vec<onyxine::toolcall::ToolCallEvent>, out: &mut Vec<StreamMsg>) {
+        for ev in events {
+            match ev {
+                onyxine::toolcall::ToolCallEvent::Content(c) => {
+                    if !c.is_empty() {
+                        out.push(StreamMsg::Text(c));
+                    }
+                }
+                onyxine::toolcall::ToolCallEvent::ToolCall(call) => {
+                    let index = self.next_index;
+                    self.next_index += 1;
+                    self.any_calls = true;
+                    out.push(StreamMsg::ToolCallStart {
+                        index,
+                        id: unique_id("call"),
+                        name: call.name,
+                    });
+                    out.push(StreamMsg::ToolCallArgs {
+                        index,
+                        args: call.arguments,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Channel-level insertion point shared by both streaming servers: forwards
+/// the generation channel through the classifier so downstream SSE mapping
+/// stays a stateless one-message-one-event projection (the T5-05 invariant).
+/// The bounded middle channel preserves backpressure end to end.
+fn spawn_tool_stream_transform(
+    mut rx: tokio::sync::mpsc::Receiver<StreamMsg>,
+    active: bool,
+) -> tokio::sync::mpsc::Receiver<StreamMsg> {
+    let (tx, out_rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut classifier = ToolStreamClassifier::new(active);
+        while let Some(msg) = rx.recv().await {
+            for m in classifier.classify(msg) {
+                if tx.send(m).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    out_rx
+}
+
+/// OpenAI streaming wire shape for a call's opening frame: index, id, type,
+/// function name, and the canonical empty arguments string that clients
+/// (opaline included) treat as the start marker rather than a chunk.
+fn tool_call_start_delta_json(index: u32, id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "tool_calls": [{
+            "index": index,
+            "id": id,
+            "type": "function",
+            "function": {"name": name, "arguments": ""},
+        }]
+    })
+}
+
+/// OpenAI streaming wire shape for argument chunks: no id, no name — only
+/// the index binding and the arguments fragment.
+fn tool_call_args_delta_json(index: u32, args: &str) -> serde_json::Value {
+    serde_json::json!({
+        "tool_calls": [{
+            "index": index,
+            "function": {"arguments": args},
+        }]
+    })
 }
 
 /// StreamMsg variant of flush_utf8 for the reworked SSE path.
@@ -6762,6 +7113,7 @@ fn stream_completion(
     chat: bool,
     include_usage: bool,
     rendered_by_gguf_jinja: bool,
+    tools_active: bool,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
@@ -6890,6 +7242,7 @@ fn stream_completion(
     // T5-05 envelope — one id/created across the response's chunks.
     let chunk_id_static = unique_id("chatcmpl");
     let chunk_created_static = now_secs();
+    let rx = spawn_tool_stream_transform(rx, tools_active);
     let mut stream_failed = false;
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
         // T5-05: same wire contract as the q4 stack — envelope fields on
@@ -6938,6 +7291,27 @@ fn stream_completion(
                         }
                     });
                     Some(axum::response::sse::Event::default().data(env(serde_json::json!([]), usage)))
+                } else {
+                    None
+                }
+            }
+            StreamMsg::ToolCallStart { index, id, name } => {
+                if chat {
+                    let delta = tool_call_start_delta_json(index, &id, &name);
+                    let choices = serde_json::json!([{"index": 0, "delta": delta, "finish_reason": null}]);
+                    Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
+                } else {
+                    // The completions endpoint never activates parsing, so
+                    // this frame cannot exist here — dropping is unreachable
+                    // defense rather than a real path.
+                    None
+                }
+            }
+            StreamMsg::ToolCallArgs { index, args } => {
+                if chat {
+                    let delta = tool_call_args_delta_json(index, &args);
+                    let choices = serde_json::json!([{"index": 0, "delta": delta, "finish_reason": null}]);
+                    Some(axum::response::sse::Event::default().data(env(choices, serde_json::json!({}))))
                 } else {
                     None
                 }
@@ -7744,6 +8118,370 @@ mod t511_tests {
         let segs = render_segments_resolved(&weather_tools_body(), "auto", Some(&tmpl)).unwrap();
         let joined = segments_joined(&segs);
         assert!(joined.contains("get_weather"), "{joined:?}");
+    }
+
+    fn shape(text: &str, active: bool) -> (Option<String>, Vec<onyxine::toolcall::ParsedToolCall>) {
+        shape_tool_call_message(text, active)
+    }
+
+    #[test]
+    fn inactive_shaping_passes_text_through() {
+        let (content, calls) = shape("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>", false);
+        assert_eq!(calls.len(), 0);
+        assert_eq!(content.as_deref(), Some("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>"),
+            "inactive parsing must leave the bytes untouched");
+    }
+
+    #[test]
+    fn active_shaping_extracts_calls_and_content() {
+        let (content, calls) = shape(
+            "checking now <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+            true,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(content.as_deref(), Some("checking now "));
+    }
+
+    #[test]
+    fn active_shaping_pure_calls_yield_none_content() {
+        let (content, calls) = shape(
+            "<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>",
+            true,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(content, None, "empty content must become JSON null, not empty string");
+    }
+
+    #[test]
+    fn active_shaping_whitespace_only_content_becomes_none() {
+        let (content, calls) = shape(
+            "\n <tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call> \n",
+            true,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(content, None, "whitespace-only padding around calls is not content: {content:?}");
+    }
+
+    #[test]
+    fn active_shaping_without_calls_keeps_string_content() {
+        let (content, calls) = shape("plain answer", true);
+        assert!(calls.is_empty());
+        assert_eq!(content.as_deref(), Some("plain answer"));
+    }
+
+    #[test]
+    fn malformed_output_stays_content_even_when_active() {
+        let broken = "<tool_call>not json!!</tool_call>";
+        let (content, calls) = shape(broken, true);
+        assert!(calls.is_empty());
+        assert_eq!(content.as_deref(), Some(broken));
+    }
+
+    #[test]
+    fn tool_call_finish_reason_prefers_length_over_tool_calls() {
+        assert_eq!(tool_finish_reason("length", 1), "length");
+        assert_eq!(tool_finish_reason("stop", 2), "tool_calls");
+        assert_eq!(tool_finish_reason("stop", 0), "stop");
+    }
+
+    async fn transform_collect(msgs: Vec<StreamMsg>, active: bool) -> Vec<StreamMsg> {
+        let mut c = ToolStreamClassifier::new(active);
+        let mut out = Vec::new();
+        for m in msgs {
+            out.extend(c.classify(m));
+        }
+        out
+    }
+
+    fn summary(msgs: &[StreamMsg]) -> Vec<String> {
+        msgs.iter()
+            .map(|m| match m {
+                StreamMsg::Text(t) => format!("text:{t}"),
+                StreamMsg::Reasoning(r) => format!("reasoning:{r}"),
+                StreamMsg::Finish(f) => format!("finish:{f}"),
+                StreamMsg::Usage { .. } => "usage".to_string(),
+                StreamMsg::Err(e) => format!("err:{e}"),
+                StreamMsg::End => "end".to_string(),
+                StreamMsg::ToolCallStart { index, name, .. } => format!("start{index}:{name}"),
+                StreamMsg::ToolCallArgs { index, args } => format!("args{index}:{args}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn transform_inactive_passes_everything_through() {
+        let msgs = vec![
+            StreamMsg::Text("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>".to_string()),
+            StreamMsg::Finish("stop"),
+            StreamMsg::End,
+        ];
+        let out = transform_collect(msgs, false).await;
+        let kinds = summary(&out);
+        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        assert!(kinds[0].starts_with("text:"), "{kinds:?}");
+        assert_eq!(kinds[1], "finish:stop");
+    }
+
+    #[tokio::test]
+    async fn transform_active_emits_start_then_args_and_rewrites_finish() {
+        let msgs = vec![
+            StreamMsg::Text("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"P\"}}</tool_call>".to_string()),
+            StreamMsg::Finish("stop"),
+            StreamMsg::End,
+        ];
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        assert!(kinds.iter().any(|k| k.starts_with("start0:get_weather")), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k.starts_with("args0:")), "{kinds:?}");
+        assert!(kinds.iter().any(|k| *k == "finish:tool_calls"), "{kinds:?}");
+        // order: start before args before finish
+        let pos = |needle: &str| kinds.iter().position(|k| k.starts_with(needle)).unwrap();
+        assert!(pos("start0") < pos("args0"), "{kinds:?}");
+        assert!(pos("args0") < pos("finish:"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_preserves_content_around_calls_in_order() {
+        let msgs = vec![
+            StreamMsg::Text("checking ".to_string()),
+            StreamMsg::Text("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call> done".to_string()),
+            StreamMsg::Finish("stop"),
+        ];
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        let pos = |needle: &str| kinds.iter().position(|k| k.starts_with(needle));
+        assert!(pos("text:checking").is_some(), "{kinds:?}");
+        assert!(pos("start0").is_some(), "{kinds:?}");
+        assert!(pos("text: done").is_some(), "{kinds:?}");
+        assert!(pos("text:checking").unwrap() < pos("start0").unwrap(), "{kinds:?}");
+        assert!(pos("start0").unwrap() < pos("text: done").unwrap(), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_degrades_malformed_to_text_stream() {
+        let msgs = vec![
+            StreamMsg::Text("<tool_call>broken!!</tool_call>".to_string()),
+            StreamMsg::Finish("stop"),
+        ];
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        assert!(!kinds.iter().any(|k| k.starts_with("start")), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k.contains("broken!!")), "{kinds:?}");
+        assert!(kinds.iter().any(|k| *k == "finish:stop"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_length_finish_is_never_rewritten() {
+        let msgs = vec![
+            StreamMsg::Text("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>".to_string()),
+            StreamMsg::Finish("length"),
+        ];
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        assert!(kinds.iter().any(|k| *k == "finish:length"), "{kinds:?}");
+        assert!(!kinds.iter().any(|k| *k == "finish:tool_calls"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_multiple_calls_get_incrementing_indices_and_unique_ids() {
+        let input = "<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"b\",\"arguments\":{}}</tool_call>";
+        let msgs = vec![StreamMsg::Text(input.to_string()), StreamMsg::Finish("stop")];
+        let out = transform_collect(msgs, true).await;
+        let starts: Vec<(u32, String)> = out
+            .iter()
+            .filter_map(|m| match m {
+                StreamMsg::ToolCallStart { index, id, .. } => Some((*index, id.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 2, "{:?}", summary(&out));
+        assert_eq!(starts[0].0, 0);
+        assert_eq!(starts[1].0, 1);
+        assert_ne!(starts[0].1, starts[1].1, "ids must be unique per call");
+    }
+
+    #[tokio::test]
+    async fn transform_no_calls_keeps_finish_unchanged() {
+        let msgs = vec![StreamMsg::Text("plain".to_string()), StreamMsg::Finish("stop")];
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        assert_eq!(kinds, vec!["text:plain", "finish:stop"], "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_handles_token_sized_chunks() {
+        let input = "pre <tool_call>{\"name\":\"f\",\"arguments\":{\"x\":1}}</tool_call>";
+        let pieces: Vec<String> = input
+            .as_bytes()
+            .chunks(3)
+            .map(|c| String::from_utf8_lossy(c).to_string())
+            .collect();
+        let mut msgs: Vec<StreamMsg> = pieces.into_iter().map(StreamMsg::Text).collect();
+        msgs.push(StreamMsg::Finish("stop"));
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        assert!(kinds.iter().any(|k| k.starts_with("start0:f")), "{kinds:?}");
+    }
+
+    #[test]
+    fn tool_call_sse_delta_shapes_match_openai() {
+        let start = tool_call_start_delta_json(2, "call_xyz", "get_weather");
+        assert_eq!(start["tool_calls"][0]["index"], 2);
+        assert_eq!(start["tool_calls"][0]["id"], "call_xyz");
+        assert_eq!(start["tool_calls"][0]["type"], "function");
+        assert_eq!(start["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(start["tool_calls"][0]["function"]["arguments"], "");
+        let args = tool_call_args_delta_json(2, "{\"city\":");
+        assert_eq!(args["tool_calls"][0]["index"], 2);
+        assert_eq!(args["tool_calls"][0]["function"]["arguments"], "{\"city\":");
+        assert!(args["tool_calls"][0].get("id").is_none(), "arg chunks must not repeat id");
+        assert!(args["tool_calls"][0]["function"].get("name").is_none(), "arg chunks must not repeat name");
+    }
+
+    #[test]
+    fn tool_choice_none_suppresses_legacy_injection() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!("none");
+        let segs = render_segments(&body, "chatml").unwrap();
+        let joined = segments_joined(&segs);
+        assert!(!joined.contains("# Tools"), "tool_choice=none must strip declarations: {joined:?}");
+        assert!(!joined.contains("get_weather"), "{joined:?}");
+    }
+
+    #[test]
+    fn tool_choice_none_suppresses_embedded_template_tools() {
+        let tmpl = GgufChatTemplate {
+            source: "{% if tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}".to_string(),
+            bos_token: None,
+            eos_token: None,
+        };
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!("none");
+        let segs = render_segments_resolved(&body, "auto", Some(&tmpl)).unwrap();
+        let joined = segments_joined(&segs);
+        assert!(!joined.contains("get_weather"), "embedded template must see tools as absent: {joined:?}");
+    }
+
+    #[test]
+    fn tool_choice_none_disables_parsing_activation() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!("none");
+        assert!(!effective_tools_active(&body), "none means no parsing, no injection");
+        assert!(effective_tools_active(&weather_tools_body()), "default is auto");
+        let mut auto = weather_tools_body();
+        auto["tool_choice"] = serde_json::json!("auto");
+        assert!(effective_tools_active(&auto));
+    }
+
+    #[test]
+    fn tool_choice_required_is_an_honest_unsupported_error() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!("required");
+        let err = render_segments(&body, "chatml").unwrap_err();
+        assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tool_choice_named_function_is_an_honest_unsupported_error() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "get_weather"}});
+        let err = render_segments(&body, "chatml").unwrap_err();
+        assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tool_choice_invalid_string_is_a_validation_error() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!("sometimes");
+        let err = render_segments(&body, "chatml").unwrap_err();
+        assert!(
+            matches!(err, RenderPromptError::ToolsUnsupported(_) | RenderPromptError::Template(_)),
+            "invalid values must surface as 400-mapped errors: {err:?}"
+        );
+    }
+
+    #[test]
+    fn tool_choice_none_without_tools_is_a_noop_not_an_error() {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "none"
+        });
+        render_segments(&body, "chatml").expect("none without tools is meaningless but harmless");
+    }
+
+    #[test]
+    fn chatml_roundtrip_serializes_assistant_tool_calls_back() {
+        let body = serde_json::json!({"messages":[
+            {"role":"user","content":"weather in Paris?"},
+            {"role":"assistant","content":"","tool_calls":[{
+                "id":"call_1","type":"function",
+                "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}
+            }]},
+            {"role":"tool","tool_call_id":"call_1","content":"sunny, 22C"},
+            {"role":"user","content":"thanks"}
+        ]});
+        let segs = render_segments(&body, "chatml").unwrap();
+        let joined = segments_joined(&segs);
+        assert!(joined.contains("<tool_call>"), "call block must round-trip: {joined:?}");
+        assert!(joined.contains("get_weather"), "{joined:?}");
+        assert!(joined.contains("Paris"), "{joined:?}");
+        // official wire shape: {"name": "X", "arguments": <verbatim string>}
+        assert!(joined.contains("{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Paris\"}}"),
+            "official serialization shape: {joined:?}");
+        assert!(joined.contains("<tool_response>"), "tool response binding must survive: {joined:?}");
+        assert!(joined.contains("sunny, 22C"), "{joined:?}");
+    }
+
+    #[test]
+    fn chatml_roundtrip_positions_calls_after_content_like_official_template() {
+        let body = serde_json::json!({"messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":"Let me check.","tool_calls":[{
+                "id":"c1","type":"function",
+                "function":{"name":"f","arguments":"{}"}
+            },{
+                "id":"c2","type":"function",
+                "function":{"name":"g","arguments":"{\"x\":1}"}
+            }]},
+            {"role":"tool","tool_call_id":"c1","content":"r1"},
+            {"role":"tool","tool_call_id":"c2","content":"r2"}
+        ]});
+        let segs = render_segments(&body, "chatml").unwrap();
+        let literal: String = segs.iter().filter(|(_, m)| !*m).map(|(t, _)| t.as_str()).collect();
+        let expected = "Let me check.\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>\n<tool_call>\n{\"name\": \"g\", \"arguments\": {\"x\":1}}\n</tool_call>";
+        assert!(literal.contains(expected), "official multi-call layout, got: {literal:?}");
+    }
+
+    #[test]
+    fn chatml_roundtrip_object_arguments_serialize_as_json_not_verbatim() {
+        // Some clients send arguments already-parsed (object form). Official
+        // template tojson's them; a string would be embedded verbatim.
+        let body = serde_json::json!({"messages":[
+            {"role":"assistant","content":"","tool_calls":[{
+                "id":"c1","type":"function",
+                "function":{"name":"f","arguments":{"x":1}}
+            }]}
+        ]});
+        let segs = render_segments(&body, "chatml").unwrap();
+        let joined = segments_joined(&segs);
+        assert!(joined.contains("<tool_call>"), "{joined:?}");
+    }
+
+    #[test]
+    fn roundtrip_serialization_stays_literal_segments() {
+        let body = serde_json::json!({"messages":[
+            {"role":"assistant","content":"","tool_calls":[{
+                "id":"c1","type":"function",
+                "function":{"name":"f","arguments":"{}"}
+            }]}
+        ]});
+        let segs = render_segments(&body, "chatml").unwrap();
+        for (text, is_markup) in &segs {
+            if text.contains("<tool_call>") {
+                assert!(!is_markup, "round-tripped client data must stay literal: {segs:?}");
+            }
+        }
     }
 
     #[test]
