@@ -5372,7 +5372,9 @@ fn shaped_message_json(
         None => msg["content"] = serde_json::Value::Null,
     }
     if let Some(r) = reasoning {
-        msg["reasoning_content"] = serde_json::Value::String(r.to_string());
+        if !r.is_empty() {
+            msg["reasoning_content"] = serde_json::Value::String(r.to_string());
+        }
     }
     if !calls.is_empty() {
         msg["tool_calls"] = openai_tool_calls_json(calls);
@@ -6415,6 +6417,11 @@ fn render_error_response(err: &RenderPromptError) -> axum::response::Response {
 /// not something to silently improvise around.
 fn extract_tools_array(body: &serde_json::Value) -> Result<Option<Vec<serde_json::Value>>, RenderPromptError> {
     check_tool_choice(body)?;
+    if matches!(body.get("tools"), Some(v) if !v.is_null() && !v.is_array()) {
+        return Err(RenderPromptError::Template(
+            onyxine::chattpl::ChatTemplateError::InvalidInput("/tools must be an array"),
+        ));
+    }
     if tool_choice_is_none(body) {
         return Ok(None);
     }
@@ -6422,9 +6429,7 @@ fn extract_tools_array(body: &serde_json::Value) -> Result<Option<Vec<serde_json
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Array(a)) if a.is_empty() => Ok(None),
         Some(serde_json::Value::Array(a)) => Ok(Some(a.clone())),
-        Some(_) => Err(RenderPromptError::Template(
-            onyxine::chattpl::ChatTemplateError::InvalidInput("/tools must be an array"),
-        )),
+        Some(_) => unreachable!("non-array tools rejected above"),
     }
 }
 
@@ -6463,7 +6468,12 @@ fn tool_choice_is_none(body: &serde_json::Value) -> bool {
 /// the model cannot call what it never saw, which is the only honest way to
 /// honor the semantic without constrained decoding.
 fn effective_tools_active(body: &serde_json::Value) -> bool {
-    request_has_tools(body) && !tool_choice_is_none(body)
+    // Raw prompts are client-owned end to end: the server cannot know which
+    // emission dialect (if any) the client rendered, so running the Qwen
+    // dialect parser against their output would be inventing structure.
+    request_has_tools(body)
+        && !tool_choice_is_none(body)
+        && body.get("prompt").and_then(|v| v.as_str()).is_none()
 }
 
 fn request_has_tools(body: &serde_json::Value) -> bool {
@@ -6508,9 +6518,12 @@ fn serialize_history_tool_calls(content: &str, tool_calls: &[serde_json::Value])
         if (i == 0 && !content.is_empty()) || i > 0 {
             out.push('\n');
         }
-        out.push_str("<tool_call>\n{\"name\": \"");
-        out.push_str(name);
-        out.push_str("\", \"arguments\": ");
+        out.push_str("<tool_call>\n{\"name\": ");
+        // serde quoting is load-bearing here: a verbatim name containing a
+        // quote, backslash, or the close tag itself would corrupt the
+        // emission object structure the model reads back next turn.
+        out.push_str(&serde_json::to_string(name).unwrap_or_default());
+        out.push_str(", \"arguments\": ");
         match func.get("arguments") {
             Some(serde_json::Value::String(a)) => out.push_str(a),
             Some(other) => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
@@ -6523,6 +6536,10 @@ fn serialize_history_tool_calls(content: &str, tool_calls: &[serde_json::Value])
 
 
 fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(String, bool)>, RenderPromptError> {
+    // Validation runs before the raw-prompt early return: client-owned
+    // rendering may bypass injection, but it must never bypass the honest
+    // rejection of semantics we cannot honor.
+    check_tool_choice(body)?;
     if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
         // Raw completions are pre-rendered prompts: the client owns the
         // template (the desktop GUI renders chatml client-side and sends the
@@ -6967,6 +6984,16 @@ impl ToolStreamClassifier {
                 let events = self.parser.finish();
                 self.push_events(events, &mut v);
                 v.push(StreamMsg::End);
+                v
+            }
+            // Error frames flush first: degraded content trailing AFTER the
+            // error would arrive when the client has already failed the
+            // stream — the worst possible ordering.
+            e @ StreamMsg::Err(_) => {
+                let mut v = Vec::new();
+                let events = self.parser.finish();
+                self.push_events(events, &mut v);
+                v.push(e);
                 v
             }
             other => vec![other],
@@ -8482,6 +8509,63 @@ mod t511_tests {
                 assert!(!is_markup, "round-tripped client data must stay literal: {segs:?}");
             }
         }
+    }
+
+    #[test]
+    fn raw_prompt_never_activates_tool_parsing() {
+        let mut body = weather_tools_body();
+        body["prompt"] = serde_json::json!("pre-rendered");
+        assert!(!effective_tools_active(&body),
+            "raw prompts are client-owned end to end — server-side dialect parsing cannot know their dialect");
+    }
+
+    #[test]
+    fn raw_prompt_still_validates_tool_choice_honestly() {
+        let mut body = weather_tools_body();
+        body["prompt"] = serde_json::json!("pre-rendered");
+        body["tool_choice"] = serde_json::json!("required");
+        let err = render_segments(&body, "chatml").unwrap_err();
+        assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn roundtrip_escapes_quotes_in_function_names() {
+        let body = serde_json::json!({"messages":[
+            {"role":"assistant","content":"","tool_calls":[{
+                "id":"c1","type":"function",
+                "function":{"name":"we\"ird","arguments":"{}"}
+            }]}
+        ]});
+        let segs = render_segments(&body, "chatml").unwrap();
+        let literal: String = segs.iter().filter(|(_, m)| !*m).map(|(t, _)| t.as_str()).collect();
+        assert!(literal.contains("{\"name\": \"we\\\"ird\", \"arguments\""),
+            "name must be json-escaped inside the emission object: {literal:?}");
+    }
+
+    #[test]
+    fn tool_choice_none_with_non_array_tools_is_still_a_type_error() {
+        let mut body = weather_tools_body();
+        body["tools"] = serde_json::json!("not-an-array");
+        body["tool_choice"] = serde_json::json!("none");
+        let err = render_segments(&body, "chatml").unwrap_err();
+        assert!(matches!(err, RenderPromptError::Template(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_error_frame_flushes_degradation_before_it() {
+        let msgs = vec![
+            StreamMsg::Text("<tool_call>{\"name\": \"f\" broken".to_string()),
+            StreamMsg::Err("engine died".to_string()),
+            StreamMsg::End,
+        ];
+        let out = transform_collect(msgs, true).await;
+        let kinds = summary(&out);
+        let content_pos = kinds.iter().position(|k| k.contains("broken"));
+        let err_pos = kinds.iter().position(|k| k.starts_with("err:"));
+        assert!(content_pos.is_some(), "degraded content must appear: {kinds:?}");
+        assert!(err_pos.is_some(), "{kinds:?}");
+        assert!(content_pos.unwrap() < err_pos.unwrap(),
+            "degradation after the error frame is the worst ordering: {kinds:?}");
     }
 
     #[test]

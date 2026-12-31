@@ -40,7 +40,20 @@ pub struct ToolCallParser {
     /// Block-mode accumulation, everything after the open tag.
     block: String,
     in_block: bool,
-    finished: bool,
+    /// Close-scan cursor: bytes of `block` already lexed. The block only
+    /// ever grows, so the scan is resumable — token-granularity feeds stay
+    /// O(total bytes) instead of quadratic in the argument payload size.
+    scan_pos: usize,
+    scan_in_string: bool,
+    scan_escape: bool,
+    /// Set when a literal newline appears inside string state. JSON strings
+    /// cannot contain control characters, so the block is unrecoverably
+    /// malformed at that point — degradation is certain and the close tag
+    /// can no longer meaningfully hide inside a string. Scanning the rest
+    /// naively is the correct recovery: it bounds the degraded region at
+    /// the first close tag instead of swallowing the remainder of the
+    /// response into one at-end flush.
+    scan_poisoned: bool,
 }
 
 impl Default for ToolCallParser {
@@ -55,7 +68,10 @@ impl ToolCallParser {
             lookahead: String::new(),
             block: String::new(),
             in_block: false,
-            finished: false,
+            scan_pos: 0,
+            scan_in_string: false,
+            scan_escape: false,
+            scan_poisoned: false,
         }
     }
 
@@ -86,7 +102,6 @@ impl ToolCallParser {
         if !self.lookahead.is_empty() {
             events.push(ToolCallEvent::Content(std::mem::take(&mut self.lookahead)));
         }
-        self.finished = true;
         events
     }
 
@@ -96,7 +111,7 @@ impl ToolCallParser {
     fn pump(&mut self, events: &mut Vec<ToolCallEvent>) {
         loop {
             if self.in_block {
-                let Some(pos) = find_close_outside_strings(&self.block) else {
+                let Some(pos) = self.scan_close() else {
                     // Everything stays buffered: partial close tags cannot
                     // straddle-loss because nothing is emitted until the full
                     // close tag is present in the accumulation.
@@ -110,6 +125,10 @@ impl ToolCallParser {
                 }
                 self.block.clear();
                 self.in_block = false;
+                self.scan_pos = 0;
+                self.scan_in_string = false;
+                self.scan_escape = false;
+                self.scan_poisoned = false;
                 self.lookahead.push_str(&after);
                 continue;
             }
@@ -141,32 +160,58 @@ impl ToolCallParser {
     }
 }
 
-/// Find the close tag while skipping occurrences inside JSON string values.
-/// Arguments can legitimately contain the literal text `</tool_call>` (a tool
-/// writing XML, say); string lexing is context-free even when the surrounding
-/// JSON is malformed, so this scan never produces a false negative that naive
-/// matching would have avoided — it only removes false positives.
-fn find_close_outside_strings(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let close = CLOSE.as_bytes();
-    let mut in_string = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            match b {
-                b'\\' => i += 1, // escape absorbs the next byte
-                b'"' => in_string = false,
-                _ => {}
+impl ToolCallParser {
+    /// Resumable close-tag scan over the block accumulation. Skips close-tag
+    /// occurrences inside JSON string values — arguments can legitimately
+    /// contain the literal text `</tool_call>` (a tool writing XML, say).
+    /// String lexing is context-free even when the surrounding JSON is
+    /// malformed; the poison fallback handles the one case lexing cannot —
+    /// a string terminated by a literal newline, which is never valid JSON.
+    fn scan_close(&mut self) -> Option<usize> {
+        let bytes = self.block.as_bytes();
+        let close = CLOSE.as_bytes();
+        while self.scan_pos < bytes.len() {
+            let i = self.scan_pos;
+            let b = bytes[i];
+            if !self.scan_poisoned && self.scan_in_string {
+                if self.scan_escape {
+                    self.scan_escape = false;
+                } else {
+                    match b {
+                        b'\\' => self.scan_escape = true,
+                        b'"' => self.scan_in_string = false,
+                        b'\n' => {
+                            // Literal control character inside string state:
+                            // never valid JSON — switch to naive scanning so
+                            // the degraded region still ends at a close tag.
+                            self.scan_poisoned = true;
+                            self.scan_in_string = false;
+                        }
+                        _ => {}
+                    }
+                }
+                self.scan_pos += 1;
+            } else if !self.scan_poisoned && b == b'"' {
+                self.scan_in_string = true;
+                self.scan_pos += 1;
+            } else if b == b'<' {
+                if bytes.len() - i < close.len() {
+                    // Partial close tag at the buffer tail: hold the cursor
+                    // here WITHOUT consuming — the next feed resumes at this
+                    // byte and re-tests with the complete tag present.
+                    // Consuming it would lose every byte-at-a-time close.
+                    break;
+                }
+                if &bytes[i..i + close.len()] == close {
+                    return Some(i);
+                }
+                self.scan_pos += 1;
+            } else {
+                self.scan_pos += 1;
             }
-        } else if b == b'"' {
-            in_string = true;
-        } else if b == b'<' && bytes.len() - i >= close.len() && &bytes[i..i + close.len()] == close {
-            return Some(i);
         }
-        i += 1;
+        None
     }
-    None
 }
 
 /// Length of the longest suffix of `s` that is a proper prefix of the open
@@ -406,6 +451,46 @@ mod tests {
     fn escaped_quotes_in_strings_are_lexed_correctly() {
         let input = "<tool_call>{\"name\": \"f\", \"arguments\": {\"q\": \"a \\\"quoted\\\" bit\"}}</tool_call>";
         let ev = run(&[input]);
+        assert_eq!(calls_of(&ev).len(), 1, "{ev:?}");
+    }
+
+    #[test]
+    fn newline_inside_string_state_recovers_close_detection() {
+        // JSON strings cannot contain literal control characters: a raw
+        // newline inside string state proves the block malformed regardless
+        // of what follows. Recovery scanning must still find the close tag
+        // so the degraded region ends there instead of swallowing the rest
+        // of the response into one at-end flush.
+        let input = "<tool_call>{\"name\": \"f\n broken\"</tool_call>tail-after";
+        let ev = run(&[input]);
+        assert_eq!(content_of(&ev), input, "{ev:?}");
+        assert!(calls_of(&ev).is_empty());
+    }
+
+    #[test]
+    fn malformed_unterminated_string_does_not_swallow_following_tokens() {
+        let mut p = ToolCallParser::new();
+        p.feed("<tool_call>{\"name\": \"unterminated");
+        // Without recovery, every later byte disappears into the block until
+        // finish. With newline recovery, a close tag after a newline is seen.
+        let ev = p.feed("\nmore junk\n</tool_call>");
+        let degraded: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                ToolCallEvent::Content(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(degraded.contains("unterminated"), "close tag never detected: {ev:?}");
+    }
+
+    #[test]
+    fn escape_sequence_split_across_feeds_scans_correctly() {
+        // Backslash at the end of one feed, quote at the start of the next:
+        // the resume cursor must not misinterpret the quote as a string end.
+        let input = "<tool_call>{\"name\": \"f\", \"arguments\": {\"q\": \"a\\\"b\"}}</tool_call>";
+        let split = input.find("a\\").unwrap() + 2;
+        let ev = run(&[&input[..split], &input[split..]]);
         assert_eq!(calls_of(&ev).len(), 1, "{ev:?}");
     }
 
