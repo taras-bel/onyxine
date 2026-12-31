@@ -1014,16 +1014,28 @@ pub struct Qwen4StreamParser {
     /// Ids collected inside the current tool block (between the control tags).
     tool_buf_ids: Vec<u32>,
     call_index: usize,
+    extract_tools: bool,
 }
 
 impl Qwen4StreamParser {
     pub fn new(controls: Qwen4ControlIds) -> Self {
+        Self::with_extraction(controls, true)
+    }
+
+    /// `extract_tools == false` implements the spec gate for requests without
+    /// tool declarations (or `tool_choice: none`): the model's control tokens
+    /// are still control tokens, but `<tool_call>` does not open extraction —
+    /// the whole block decodes as ordinary text content, exactly the Basalt
+    /// Chat rule the T5-12 spec mandates. Reasoning separation is unaffected:
+    /// thinking is not a tool feature.
+    pub fn with_extraction(controls: Qwen4ControlIds, extract_tools: bool) -> Self {
         Self {
             controls,
             state: StreamState::Start,
             text_bytes: Vec::new(),
             tool_buf_ids: Vec::new(),
             call_index: 0,
+            extract_tools,
         }
     }
 
@@ -1051,7 +1063,7 @@ impl Qwen4StreamParser {
             StreamState::Start => {
                 if id == self.controls.think_open {
                     self.state = StreamState::Think;
-                } else if id == self.controls.tool_call_open {
+                } else if id == self.controls.tool_call_open && self.extract_tools {
                     self.begin_call();
                 } else if id == self.controls.think_close {
                     // Stray close with no open: ignore defensively.
@@ -1071,7 +1083,7 @@ impl Qwen4StreamParser {
                 }
             }
             StreamState::Content => {
-                if id == self.controls.tool_call_open {
+                if id == self.controls.tool_call_open && self.extract_tools {
                     self.flush_text_content(out);
                     self.begin_call();
                 } else {

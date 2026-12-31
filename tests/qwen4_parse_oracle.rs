@@ -343,3 +343,70 @@ fn stream_semantics_on_key_cases() {
         "expected ToolCallError: {events:?}"
     );
 }
+
+/// Spec gate: without tool declarations (or tool_choice none) extraction is
+/// OFF — the same control-id sequence yields no tool events at all, the
+/// markup surfaces as ordinary text content, and reasoning still separates
+/// (thinking is not a tool feature).
+#[test]
+fn extraction_gate_off_markup_becomes_text() {
+    let Some(path) = model_path() else {
+        eprintln!("qwen4 GGUF absent — skipping extraction gate validation");
+        return;
+    };
+    let model = Model::open(&path).expect("qwen4 model opens");
+    let text = std::fs::read_to_string("tests/fixtures/qwen4/parse_oracle.json").unwrap();
+    let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
+    let ids: Vec<u32> = cases
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("one_call"))
+        .and_then(|c| c.get("ids").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.as_u64().map(|x| x as u32))
+        .collect();
+    assert!(!ids.is_empty(), "one_call fixture missing");
+
+    let controls = resolve_control_ids(&model.tok).expect("controls resolve");
+    let mut p = Qwen4StreamParser::with_extraction(controls, false);
+    let mut events = Vec::new();
+    // byte-wise feeding exercises the gate across every chunk boundary
+    for id in &ids {
+        events.extend(p.push(&[*id], &model.tok));
+    }
+    events.extend(p.finish(&model.tok));
+
+    let tool_events = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Qwen4StreamEvent::ToolCallStart { .. }
+                    | Qwen4StreamEvent::ToolCallArgs { .. }
+                    | Qwen4StreamEvent::ToolCallEnd { .. }
+                    | Qwen4StreamEvent::ToolCallError { .. }
+            )
+        })
+        .count();
+    assert_eq!(tool_events, 0, "gated-off parse must emit no tool events: {events:?}");
+
+    let (reasoning, content) = concat_text(&events);
+    assert_eq!(reasoning, "need weather", "reasoning separation is not a tool feature");
+    assert!(
+        content.contains("<tool_call>") && content.contains("<function=get_weather>"),
+        "markup must survive as ordinary text content: {content:?}"
+    );
+    assert!(
+        content.contains("</tool_call>"),
+        "close tag survives as text too: {content:?}"
+    );
+
+    // control check: the SAME ids with extraction ON produce exactly one call —
+    // proving the gate is the discriminating variable, not the fixture.
+    let on_events = stream_events(&ids, &model.tok, &[ids.len()]);
+    let starts = on_events
+        .iter()
+        .filter(|e| matches!(e, Qwen4StreamEvent::ToolCallStart { .. }))
+        .count();
+    assert_eq!(starts, 1, "extraction-on control must parse the call");
+}

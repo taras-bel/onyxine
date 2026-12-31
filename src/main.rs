@@ -5393,10 +5393,11 @@ fn shape_qwen4_native_response(
     prefill: &[u32],
     tok: &onyxine::tokenizer::Tokenizer,
     raw_text: &str,
+    tools_active: bool,
 ) -> Qwen4NativeShaped {
     let shaped = (|| {
         let controls = onyxine::qwen4proto::resolve_control_ids(tok).ok()?;
-        let mut parser = onyxine::qwen4proto::Qwen4StreamParser::new(controls);
+        let mut parser = onyxine::qwen4proto::Qwen4StreamParser::with_extraction(controls, tools_active);
         let mut events = parser.push(prefill, tok);
         events.extend(parser.push(gen_ids, tok));
         events.extend(parser.finish(tok));
@@ -5422,6 +5423,7 @@ fn spawn_qwen4_native_stream_transform(
     mut rx: tokio::sync::mpsc::Receiver<StreamMsg>,
     prefill: Vec<u32>,
     state: Q4ServerState,
+    tools_active: bool,
 ) -> tokio::sync::mpsc::Receiver<StreamMsg> {
     let (tx, out_rx) = tokio::sync::mpsc::channel(128);
     tokio::spawn(async move {
@@ -5432,7 +5434,7 @@ fn spawn_qwen4_native_stream_transform(
             let _ = tx.send(StreamMsg::Err("qwen4 control tokens unresolvable in this tokenizer".to_string())).await;
             return;
         };
-        let mut parser = onyxine::qwen4proto::Qwen4StreamParser::new(controls);
+        let mut parser = onyxine::qwen4proto::Qwen4StreamParser::with_extraction(controls, tools_active);
         let _prefill_events = parser.push(&prefill, &state.tok);
         let mut call_ids: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
         let mut any_calls = false;
@@ -5691,7 +5693,7 @@ async fn q4_run_request(
         let (pt, ct, cached) = usage;
         let body = if chat {
             let (message, finish) = if let Some(prefill) = &native_think_prefill {
-                let shaped = shape_qwen4_native_response(&gen_ids, prefill, &state.tok, &text);
+                let shaped = shape_qwen4_native_response(&gen_ids, prefill, &state.tok, &text, tools_active);
                 let finish = tool_finish_reason(&finish, shaped.calls.len());
                 let message = shaped_message_json(shaped.content, shaped.reasoning.as_deref(), &shaped.calls);
                 (message, finish)
@@ -5744,7 +5746,7 @@ async fn q4_run_request(
     // or every chunk would set the flag on its own drop. It already covered
     // the pre-plan wait above and is moved here without changing ownership.
     let rx = if let Some(prefill) = native_think_prefill.clone() {
-        spawn_qwen4_native_stream_transform(rx, prefill, state.clone())
+spawn_qwen4_native_stream_transform(rx, prefill, state.clone(), tools_active)
     } else {
         spawn_tool_stream_transform(rx, tools_active)
     };
