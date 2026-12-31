@@ -297,6 +297,17 @@ enum Cmd {
         /// a closed tab must not burn minutes of GPU for nobody (T5-06).
         #[arg(long = "continue-on-disconnect", default_value_t = false)]
         continue_on_disconnect: bool,
+        /// Exit with code 1 when the engine driver fails fatally (load error
+        /// or panic) instead of staying up as a 503-only corpse. For external
+        /// supervisors (systemd, Opaline, kern) that restart a clean process
+        /// themselves; default false keeps the honest error readable on
+        /// /ready (T5-01). Scope note: a wedged-but-not-crashed driver does
+        /// NOT exit — it reports 503 heartbeat-stale, and escalating a stall
+        /// heuristic into process death would risk restart loops on
+        /// legitimately slow hardware; supervisors wanting hang coverage
+        /// should poll /ready.
+        #[arg(long = "exit-on-fatal", default_value_t = false)]
+        exit_on_fatal: bool,
     },
     /// Read-only memory preflight: weights, KV pool and workspace estimates
     /// from GGUF metadata (no tensor payload is read, nothing is allocated)
@@ -812,6 +823,7 @@ fn main() -> Result<()> {
             parallel,
             chat_template,
             continue_on_disconnect,
+            exit_on_fatal,
             device,
             gpu_share,
             vram_share,
@@ -824,6 +836,7 @@ fn main() -> Result<()> {
                 cors_origins,
                 max_body_mb,
                 continue_on_disconnect,
+                exit_on_fatal,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -3605,6 +3618,9 @@ struct ServeSecurity {
     /// security knob, but this struct is the serve-options bag every one of
     /// the three server stacks already threads through.
     continue_on_disconnect: bool,
+    /// T5-01: exit the process with code 1 on fatal engine failure instead
+    /// of lingering as a 503 corpse — the external-supervisor contract.
+    exit_on_fatal: bool,
 }
 
 impl ServeSecurity {
@@ -3788,6 +3804,7 @@ fn spawn_cont_scheduler(engine: Engine, health: ServerHealth) -> Result<std::syn
     let sched = std::thread::Builder::new()
         .name("onyxine-scheduler".to_string())
         .spawn(move || {
+            run_driver_contained(&sched_health, || {
             let mut cont = ContEngine::new(engine);
             sched_health.set_phase(EnginePhase::Ready);
             loop {
@@ -3864,6 +3881,7 @@ fn spawn_cont_scheduler(engine: Engine, health: ServerHealth) -> Result<std::syn
                     }
                 }
             }
+            });
         })
         .context("spawning scheduler thread")?;
     // Dropping the JoinHandle detaches the thread intentionally: it owns the
@@ -3912,6 +3930,9 @@ async fn serve(
     let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
     println!("[+] device: {}", model.device_description());
     let health = ServerHealth::new();
+    if sec.exit_on_fatal {
+        spawn_fatal_exit_monitor(&health);
+    }
     let tx = spawn_cont_scheduler(engine, health.clone())?;
     let state = std::sync::Arc::new(Server {
         model,
@@ -4433,6 +4454,60 @@ fn readiness_response(phase: &EnginePhase, fresh: bool, model_id: &str) -> (u16,
     }
 }
 
+/// T5-01 `--exit-on-fatal`: watch the shared phase machine and end the
+/// process with exit code 1 as soon as the engine lands in `Failed`.
+/// External supervisors (systemd, Opaline, kern) key on process death to
+/// restart a clean instance; without the flag the same failure deliberately
+/// leaves the process up so a GUI can read the honest error from `/ready`.
+/// The task subscribes rather than stealing the receiver — health reads
+/// go through `Sender::borrow`, so any number of watchers can coexist.
+/// Panic containment for a whole driver-thread body. The per-job catches
+/// inside the loops protect the engine from poisoned requests, but setup
+/// code before/after them — tokenizer reopen, weight placement, session
+/// construction — is just as panic-capable, and an unwinding thread there
+/// used to skip every `set_phase` on the way out: worst case the phase
+/// stayed `Ready` forever and `/ready` returned 200 on a dead engine, the
+/// exact lie the state machine exists to kill. With this wrapper every
+/// panic lands in `Failed`, which both keeps `/ready` honest and lets
+/// `--exit-on-fatal` fire. The panic hook has already printed the payload
+/// with its backtrace; the message here is for the health surface.
+fn run_driver_contained(health: &ServerHealth, body: impl FnOnce()) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    if let Err(payload) = outcome {
+        let detail = if let Some(m) = payload.downcast_ref::<&str>() {
+            m.to_string()
+        } else if let Some(m) = payload.downcast_ref::<String>() {
+            m.clone()
+        } else {
+            "non-string payload".to_string()
+        };
+        eprintln!("[driver] fatal panic outside the job loop: {detail}");
+        health.set_phase(EnginePhase::Failed(format!("driver panicked: {detail}")));
+    }
+}
+
+fn spawn_fatal_exit_monitor(health: &ServerHealth) {
+    let mut rx = health.phase_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let fatal = match &*rx.borrow() {
+                EnginePhase::Failed(e) => Some(e.clone()),
+                _ => None,
+            };
+            if let Some(e) = fatal {
+                eprintln!(
+                    "[fatal] engine failed: {e} — exiting with code 1 (--exit-on-fatal); the supervisor owns the restart"
+                );
+                std::process::exit(1);
+            }
+            if rx.changed().await.is_err() {
+                // Sender dropped — the server is tearing down anyway.
+                return;
+            }
+        }
+    });
+}
+
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4492,10 +4567,14 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
     let path2 = path.clone();
     let health = ServerHealth::new();
+    if sec.exit_on_fatal {
+        spawn_fatal_exit_monitor(&health);
+    }
     let driver_health = health.clone();
     std::thread::Builder::new()
         .name("mistral5-driver".into())
         .spawn(move || {
+            run_driver_contained(&driver_health, || {
             let gg = match Gguf::open(&path2) {
                 Ok(g) => g,
                 Err(e) => {
@@ -4591,6 +4670,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                 driver_health.tick();
             }
             driver_health.set_phase(EnginePhase::Failed("driver thread exited".into()));
+            });
         })
         .context("spawning mistral5 driver thread")?;
 
@@ -4803,10 +4883,14 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
     let path2 = path.clone();
     let health = ServerHealth::new();
+    if sec.exit_on_fatal {
+        spawn_fatal_exit_monitor(&health);
+    }
     let driver_health = health.clone();
     std::thread::Builder::new()
         .name("qwen4exp-driver".into())
         .spawn(move || {
+            run_driver_contained(&driver_health, || {
             // T5-01: the phase machine mirrors what actually happens in this
             // thread. Any exit path — load failure, panic, channel close —
             // must land in Failed, because the HTTP port outlives us and
@@ -4918,6 +5002,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
             // holds the sender for the process lifetime), but if it ever
             // does, the port must not outlive us looking healthy.
             driver_health.set_phase(EnginePhase::Failed("driver thread exited".into()));
+            });
         })
         .context("spawning qwen4exp driver thread")?;
 
@@ -6973,6 +7058,31 @@ mod t501_tests {
 
         h.set_phase(EnginePhase::Failed("driver died".into()));
         assert!(!h.ready_now(&h.phase()), "failed is never ready");
+    }
+
+    #[test]
+    fn driver_containment_maps_out_of_loop_panic_to_failed() {
+        // Regression coverage for the review finding: a panic in driver
+        // setup/teardown code (outside the per-job catch) used to unwind
+        // the thread past every set_phase — /ready could keep returning
+        // 200 on a dead engine. The wrapper must convert any panic into
+        // the Failed terminal state, carrying the payload text.
+        let h = ServerHealth::new();
+        run_driver_contained(&h, || panic!("boom-setup-test"));
+        match h.phase() {
+            EnginePhase::Failed(e) => assert!(
+                e.contains("boom-setup-test"),
+                "panic payload must surface in the Failed reason, got: {e}"
+            ),
+            other => panic!("panic must land in Failed, got {other:?}"),
+        }
+
+        // A non-panicking body runs to completion without touching the phase.
+        let h2 = ServerHealth::new();
+        let mut ran = false;
+        run_driver_contained(&h2, || ran = true);
+        assert!(ran);
+        assert_eq!(h2.phase(), EnginePhase::Loading);
     }
 }
 

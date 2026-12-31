@@ -1,0 +1,13 @@
+# Windows main-thread stack reserve is fixed in the PE header at link time
+# and defaults to 1 MiB under MSVC. Debug builds of this crate inline the
+# serve/serve_mistral5/serve_qwen4exp futures into the async-main root
+# future, and unoptimized futures are enormous: the root object alone
+# overflows 1 MiB before clap even parses argv — the process dies with
+# STATUS_STACK_OVERFLOW on `--help` (measured 2026-12-31: same binary,
+# stack reserve patched 1 MiB -> 16 MiB with editbin, crash gone).
+# RUST_MIN_STACK cannot help — it only sizes spawned threads, never main.
+# Reserve is virtual address space, committed lazily, so this costs nothing
+# at runtime; release builds would survive without it but share the config
+# harmlessly. Linux/macOS are unaffected (8 MiB main stack by default).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-args=/STACK:8388608"]
