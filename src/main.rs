@@ -4136,6 +4136,8 @@ struct Q4Job {
     tx: tokio::sync::mpsc::Sender<StreamMsg>,
     session_key: String,
     plan_tx: Option<tokio::sync::oneshot::Sender<Q4Plan>>,
+    /// T5-12: emit per-token ids for control-id-level qwen4 protocol parsing.
+    native_qwen4: bool,
 }
 
 /// Pure alignment oracle for the serialized qwen4exp session. It deliberately
@@ -4964,9 +4966,15 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                         // is useful (session warm-up) or wasted work.
                         let _ = tx.send(plan);
                     }
+                    let native_tap = job.native_qwen4;
+                    let tx2 = job.tx.clone();
                     q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, plan, &driver_health, |bytes| {
                         tick.tick();
                         job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
+                    }, move |id| {
+                        if native_tap {
+                            job_send(&tx2, StreamMsg::TokenId(id));
+                        }
                     })
                 }));
                 match r {
@@ -5106,6 +5114,7 @@ fn q4_drive(
     plan: Q4Plan,
     health: &ServerHealth,
     mut sink: impl FnMut(&[u8]) -> bool,
+    mut token_sink: impl FnMut(u32),
 ) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
 
@@ -5241,6 +5250,7 @@ fn q4_drive(
             finish = "stop";
             break;
         }
+        token_sink(next);
         let piece = tok.decode_bytes(&[next]);
         out_bytes.extend_from_slice(&piece);
         // Emit the longest valid-UTF-8 prefix; keep the tail buffered so
@@ -5306,6 +5316,206 @@ fn q4_drive(
 /// markup discussion as invocations — the false-positive class the spec
 /// forbids. When calls are present, padding-only content collapses to null
 /// because whitespace around the blocks is framing, not an answer.
+/// Result of qwen4-native response shaping: wire-ready content/reasoning and
+/// calls in the shared wire type (arguments as a JSON object string).
+struct Qwen4NativeShaped {
+    content: Option<String>,
+    reasoning: Option<String>,
+    calls: Vec<onyxine::toolcall::ParsedToolCall>,
+    /// The output could not be validated as protocol-conformant — the wire
+    /// falls back to surfacing the raw decoded text as ordinary content.
+    degraded: bool,
+}
+
+/// Assemble the wire shape from stream-parser events. Shared by the
+/// non-streaming path (driven over the full id sequence) and the streaming
+/// transform (fed incrementally) — identical semantics in both modes.
+/// Interstitial text between calls is KEPT as content, a deliberate wire
+/// deviation from the training-oriented reference parser, which discards it.
+fn qwen4_native_events_fold(
+    events: &[onyxine::qwen4proto::Qwen4StreamEvent],
+) -> Qwen4NativeShaped {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut degraded = false;
+    // Per-index accumulation: name plus argument fragments in arrival order.
+    let mut names: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut fragments: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut order: Vec<usize> = Vec::new();
+    for ev in events {
+        match ev {
+            onyxine::qwen4proto::Qwen4StreamEvent::Reasoning(t) => reasoning.push_str(t),
+            onyxine::qwen4proto::Qwen4StreamEvent::Content(t) => content.push_str(t),
+            onyxine::qwen4proto::Qwen4StreamEvent::ToolCallStart { index, name } => {
+                names.insert(*index, name.clone());
+                if !order.contains(index) {
+                    order.push(*index);
+                }
+            }
+            onyxine::qwen4proto::Qwen4StreamEvent::ToolCallArgs { index, fragment } => {
+                fragments.entry(*index).or_default().push_str(fragment);
+            }
+            onyxine::qwen4proto::Qwen4StreamEvent::ToolCallEnd { .. } => {}
+            onyxine::qwen4proto::Qwen4StreamEvent::ToolCallError { .. } => degraded = true,
+        }
+    }
+    let mut calls = Vec::new();
+    for index in &order {
+        if let (Some(name), Some(args)) = (names.get(index), fragments.get(index)) {
+            // Arguments fragments concatenate into a complete JSON object —
+            // validated by the parser before emission. Belt-and-suspenders:
+            // a fragment sequence that fails to parse degrades the response
+            // rather than shipping invalid JSON on the wire.
+            if serde_json::from_str::<serde_json::Value>(args).is_ok() {
+                calls.push(onyxine::toolcall::ParsedToolCall {
+                    name: name.clone(),
+                    arguments: args.clone(),
+                });
+            } else {
+                degraded = true;
+            }
+        }
+    }
+    let content = if content.trim().is_empty() && !calls.is_empty() {
+        None
+    } else {
+        Some(content)
+    };
+    let reasoning = if reasoning.is_empty() { None } else { Some(reasoning) };
+    Qwen4NativeShaped { content, reasoning, calls, degraded }
+}
+
+/// Non-streaming qwen4-native shaping: parse the full control-id sequence
+/// and fold events into wire shape. A malformed protocol output degrades to
+/// the raw decoded text as plain content — honest, never silently empty.
+fn shape_qwen4_native_response(
+    gen_ids: &[u32],
+    prefill: &[u32],
+    tok: &onyxine::tokenizer::Tokenizer,
+    raw_text: &str,
+) -> Qwen4NativeShaped {
+    let shaped = (|| {
+        let controls = onyxine::qwen4proto::resolve_control_ids(tok).ok()?;
+        let mut parser = onyxine::qwen4proto::Qwen4StreamParser::new(controls);
+        let mut events = parser.push(prefill, tok);
+        events.extend(parser.push(gen_ids, tok));
+        events.extend(parser.finish(tok));
+        Some(qwen4_native_events_fold(&events))
+    })();
+    match shaped {
+        Some(s) if !s.degraded => s,
+        _ => Qwen4NativeShaped {
+            content: Some(raw_text.to_string()),
+            reasoning: None,
+            calls: Vec::new(),
+            degraded: true,
+        },
+    }
+}
+
+/// Streaming qwen4-native transform: consumes the driver's token-id stream
+/// through the incremental control-id parser and rewrites events into the
+/// standard StreamMsg vocabulary. Driver Text chunks are dropped — the
+/// parser regenerates all text from the authoritative ids, so no byte ever
+/// double-emits and no text-level forgery can fake a tool boundary.
+fn spawn_qwen4_native_stream_transform(
+    mut rx: tokio::sync::mpsc::Receiver<StreamMsg>,
+    prefill: Vec<u32>,
+    state: Q4ServerState,
+) -> tokio::sync::mpsc::Receiver<StreamMsg> {
+    let (tx, out_rx) = tokio::sync::mpsc::channel(128);
+    tokio::spawn(async move {
+        let Some(controls) = onyxine::qwen4proto::resolve_control_ids(&state.tok).ok() else {
+            // Without resolvable controls no native parsing is possible — the
+            // honest failure is immediate rather than a silent passthrough of
+            // protocol markup to the client.
+            let _ = tx.send(StreamMsg::Err("qwen4 control tokens unresolvable in this tokenizer".to_string())).await;
+            return;
+        };
+        let mut parser = onyxine::qwen4proto::Qwen4StreamParser::new(controls);
+        let _prefill_events = parser.push(&prefill, &state.tok);
+        let mut call_ids: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        let mut any_calls = false;
+
+        async fn emit_mapped(
+            events: &[onyxine::qwen4proto::Qwen4StreamEvent],
+            call_ids: &mut std::collections::HashMap<usize, String>,
+            any_calls: &mut bool,
+            tx: &tokio::sync::mpsc::Sender<StreamMsg>,
+        ) -> bool {
+            for ev in events {
+                let msgs: Vec<StreamMsg> = match ev {
+                    onyxine::qwen4proto::Qwen4StreamEvent::Reasoning(t) => {
+                        vec![StreamMsg::Reasoning(t.clone())]
+                    }
+                    onyxine::qwen4proto::Qwen4StreamEvent::Content(t) => {
+                        vec![StreamMsg::Text(t.clone())]
+                    }
+                    onyxine::qwen4proto::Qwen4StreamEvent::ToolCallStart { index, name } => {
+                        *any_calls = true;
+                        let id = call_ids
+                            .entry(*index)
+                            .or_insert_with(|| unique_id("call"))
+                            .clone();
+                        vec![StreamMsg::ToolCallStart {
+                            index: *index as u32,
+                            id,
+                            name: name.clone(),
+                        }]
+                    }
+                    onyxine::qwen4proto::Qwen4StreamEvent::ToolCallArgs { index, fragment } => {
+                        vec![StreamMsg::ToolCallArgs {
+                            index: *index as u32,
+                            args: fragment.clone(),
+                        }]
+                    }
+                    onyxine::qwen4proto::Qwen4StreamEvent::ToolCallEnd { .. } => Vec::new(),
+                    onyxine::qwen4proto::Qwen4StreamEvent::ToolCallError { message, .. } => {
+                        vec![StreamMsg::Err(format!("malformed qwen4 tool-call markup: {message}"))]
+                    }
+                };
+                for m in msgs {
+                    if tx.send(m).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                StreamMsg::TokenId(id) => {
+                    let events = parser.push(&[id], &state.tok);
+                    if !emit_mapped(&events, &mut call_ids, &mut any_calls, &tx).await {
+                        return;
+                    }
+                }
+                // Driver text is redundant for native parsing — the parser
+                // re-decodes every byte from authoritative ids. Forwarding it
+                // would double-emit content.
+                StreamMsg::Text(_) => {}
+                StreamMsg::Finish(f) => {
+                    let events = parser.finish(&state.tok);
+                    if !emit_mapped(&events, &mut call_ids, &mut any_calls, &tx).await {
+                        return;
+                    }
+                    let rewritten = if f == "length" || !any_calls { f } else { "tool_calls" };
+                    if tx.send(StreamMsg::Finish(rewritten)).await.is_err() {
+                        return;
+                    }
+                }
+                other => {
+                    if tx.send(other).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    out_rx
+}
+
 fn shape_tool_call_message(
     text: &str,
     active: bool,
@@ -5393,6 +5603,7 @@ async fn q4_run_request(
     session_key: String,
     rendered_by_gguf_jinja: bool,
     tools_active: bool,
+    native_think_prefill: Option<Vec<u32>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
@@ -5431,7 +5642,7 @@ async fn q4_run_request(
     };
     if state
         .job_tx
-        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx })
+        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4: native_think_prefill.is_some() })
         .is_err()
     {
         return error_driver_down("generation failed: driver thread is not running");
@@ -5453,11 +5664,13 @@ async fn q4_run_request(
         let _cancel_alive = &cancel_guard;
         let mut rx = rx;
         let mut text = String::new();
+        let mut gen_ids: Vec<u32> = Vec::new();
         let mut usage = (0usize, 0usize, 0usize);
         let mut finish = "stop";
         while let Some(msg) = rx.recv().await {
             match msg {
                 StreamMsg::Text(c) => text.push_str(&c),
+                StreamMsg::TokenId(id) => gen_ids.push(id),
                 StreamMsg::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
                     usage = (prompt_tokens, completion_tokens, cached_tokens);
                 }
@@ -5477,9 +5690,17 @@ async fn q4_run_request(
         }
         let (pt, ct, cached) = usage;
         let body = if chat {
-            let (content, calls) = shape_tool_call_message(&text, tools_active);
-            let finish = tool_finish_reason(&finish, calls.len());
-            let message = shaped_message_json(content, None, &calls);
+            let (message, finish) = if let Some(prefill) = &native_think_prefill {
+                let shaped = shape_qwen4_native_response(&gen_ids, prefill, &state.tok, &text);
+                let finish = tool_finish_reason(&finish, shaped.calls.len());
+                let message = shaped_message_json(shaped.content, shaped.reasoning.as_deref(), &shaped.calls);
+                (message, finish)
+            } else {
+                let (content, calls) = shape_tool_call_message(&text, tools_active);
+                let finish = tool_finish_reason(&finish, calls.len());
+                let message = shaped_message_json(content, None, &calls);
+                (message, finish)
+            };
             serde_json::json!({
                 "id": unique_id("chatcmpl"),
                 "object": "chat.completion",
@@ -5522,7 +5743,11 @@ async fn q4_run_request(
     // must die with the stream itself (client gone or stream consumed),
     // or every chunk would set the flag on its own drop. It already covered
     // the pre-plan wait above and is moved here without changing ownership.
-    let rx = spawn_tool_stream_transform(rx, tools_active);
+    let rx = if let Some(prefill) = native_think_prefill.clone() {
+        spawn_qwen4_native_stream_transform(rx, prefill, state.clone())
+    } else {
+        spawn_tool_stream_transform(rx, tools_active)
+    };
     let mut stream_failed = false;
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(move |msg| {
         // The reservation lives exactly as long as this stream: SSE end or
@@ -5548,6 +5773,7 @@ async fn q4_run_request(
             payload.to_string()
         };
         let event: Option<axum::response::sse::Event> = match msg {
+            StreamMsg::TokenId(_) => None,
             StreamMsg::End => {
                 if stream_failed {
                     None
@@ -5654,8 +5880,13 @@ async fn q4_chat_completions(
         Err(resp) => return resp,
     };
     let session_key = q4_session_key(&headers, &body);
-    let rendered_by_gguf_jinja = request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
-    let segments = match render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()) {
+    let native_qwen4 = q4_native_active(&state.template, &body);
+    let rendered_by_gguf_jinja = !native_qwen4 && request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
+    let segments = match if native_qwen4 {
+        render_qwen4_native_segments(&body)
+    } else {
+        render_segments_resolved(&body, &state.template, state.gguf_template.as_ref())
+    } {
         Ok(v) => v,
         Err(e) => return render_error_response(&e),
     };
@@ -5674,7 +5905,23 @@ async fn q4_chat_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja, effective_tools_active(&body)).await
+    let native_prefill = if native_qwen4 {
+        let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(&body);
+        let effort = onyxine::qwen4proto::normalize_thinking_controls(enable_thinking, reasoning_effort.as_deref()).unwrap_or("high");
+        match onyxine::qwen4proto::resolve_control_ids(&state.tok) {
+            Ok(c) => {
+                if effort == "off" {
+                    Some(vec![c.think_open, c.think_close])
+                } else {
+                    Some(vec![c.think_open])
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja, effective_tools_active(&body), native_prefill).await
 }
 
 async fn q4_completions(
@@ -5707,7 +5954,7 @@ async fn q4_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key, rendered_by_gguf_jinja, false).await
+    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key, rendered_by_gguf_jinja, false, None).await
 }
 
 async fn chat_completions(
@@ -6777,6 +7024,76 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
 /// completion prompts keep their client-owned-template privilege regardless
 /// of template mode; chat messages go through the same content normalization
 /// and role validation whether rendered by legacy literals or embedded Jinja.
+/// Qwen4-native protocol rendering applies in the qwen4exp server whenever
+/// the template selection is `auto` (the arch dispatch already guarantees
+/// qwen4exp there) or explicitly `qwen4`. Raw `prompt` bodies bypass all
+/// templating exactly like the other paths.
+fn q4_native_active(template: &str, body: &serde_json::Value) -> bool {
+    (template.eq_ignore_ascii_case("auto") || template.eq_ignore_ascii_case("qwen4"))
+        && body.get("prompt").and_then(|v| v.as_str()).is_none()
+}
+
+/// Normalize client reasoning-effort synonyms into the canonical four the
+/// qwen4 protocol accepts (documented Basalt-compatible map from the T5-12
+/// spec). Unknown values pass through unchanged — the protocol validator
+/// rejects them honestly.
+fn normalize_effort_synonyms(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "none" | "disabled" | "minimal" => "off".to_string(),
+        "medium" => "high".to_string(),
+        "max" | "maximum" => "xhigh".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Extract the qwen4 thinking controls from the request body. Clients pass
+/// them inside `chat_template_kwargs` (HF convention) or top-level.
+fn qwen4_thinking_controls(body: &serde_json::Value) -> (Option<bool>, Option<String>) {
+    let kwargs = body.get("chat_template_kwargs");
+    let get_in = |key: &str| -> Option<&serde_json::Value> {
+        kwargs.and_then(|k| k.get(key)).or_else(|| body.get(key))
+    };
+    let enable_thinking = get_in("enable_thinking").and_then(|v| v.as_bool());
+    let reasoning_effort = get_in("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(normalize_effort_synonyms);
+    (enable_thinking, reasoning_effort)
+}
+
+/// Render through the native Qwen4 segment encoder: exact training-protocol
+/// segments with control/data boundaries the flat embedded template cannot
+/// express. Tool gates mirror the embedded path: declarations validated,
+/// `tool_choice: none` strips them entirely, unsupported choices reject.
+fn render_qwen4_native_segments(
+    body: &serde_json::Value,
+) -> Result<Vec<(String, bool)>, RenderPromptError> {
+    check_tool_choice(body)?;
+    validate_chat_content(body)?;
+    let tools = extract_tools_array(body)?;
+    let stripped_tools;
+    let tools = if tool_choice_is_none(body) {
+        None
+    } else {
+        stripped_tools = tools;
+        stripped_tools.as_deref()
+    };
+    let messages = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(body);
+    let opts = onyxine::qwen4proto::Qwen4RenderOptions {
+        add_generation_prompt: true,
+        enable_thinking,
+        reasoning_effort,
+        preserve_thinking: None,
+    };
+    onyxine::qwen4proto::render_qwen4_segments(&messages, tools, &opts).map_err(|e| {
+        RenderPromptError::Template(onyxine::chattpl::ChatTemplateError::TemplateInput(e.to_string()))
+    })
+}
+
 fn render_segments_resolved(
     body: &serde_json::Value,
     template: &str,
@@ -6916,6 +7233,11 @@ async fn complete(
 enum StreamMsg {
     Text(String),
     Reasoning(String),
+    /// T5-12: the raw token id behind a text chunk, emitted only for qwen4-
+    /// native protocol parsing. Consumers that do not implement the qwen4
+    /// transform must ignore it — the id stream duplicates information the
+    /// parser re-decodes itself, so no pairing with Text is ever required.
+    TokenId(u32),
     /// A validated tool invocation's opening frame: index within this
     /// response's call sequence, server-minted id, function name. The wire
     /// delta carries an empty arguments string exactly like OpenAI.
@@ -7300,6 +7622,7 @@ fn stream_completion(
             payload.to_string()
         };
         let event: Option<axum::response::sse::Event> = match msg {
+            StreamMsg::TokenId(_) => None,
             StreamMsg::End => {
                 if stream_failed {
                     None
@@ -8240,6 +8563,7 @@ mod t511_tests {
                 StreamMsg::End => "end".to_string(),
                 StreamMsg::ToolCallStart { index, name, .. } => format!("start{index}:{name}"),
                 StreamMsg::ToolCallArgs { index, args } => format!("args{index}:{args}"),
+                StreamMsg::TokenId(id) => format!("tok:{id}"),
             })
             .collect()
     }
@@ -9049,5 +9373,132 @@ mod t504_tests {
             opaline_signatures.iter().any(|s| sum_msg.contains(s)),
             "sum-rule wording invisible to Opaline compaction: {sum_msg}"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod t512_wire_fold_tests {
+    use super::*;
+    use onyxine::qwen4proto::Qwen4StreamEvent as Ev;
+
+    fn evs(v: Vec<Ev>) -> Qwen4NativeShaped {
+        qwen4_native_events_fold(&v)
+    }
+
+    #[test]
+    fn fold_single_call_produces_wire_call_with_valid_json_args() {
+        let shaped = evs(vec![
+            Ev::ToolCallStart { index: 0, name: "get_weather".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "{\"city\": \"Par".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "is\"}".to_string() },
+            Ev::ToolCallEnd { index: 0 },
+        ]);
+        assert_eq!(shaped.calls.len(), 1, "one completed call expected");
+        assert_eq!(shaped.calls[0].name, "get_weather");
+        let parsed: serde_json::Value = serde_json::from_str(&shaped.calls[0].arguments)
+            .expect("arguments must be valid JSON on the wire");
+        assert_eq!(parsed["city"], "Paris");
+        assert!(shaped.content.is_none(), "calls-only answer carries null content");
+        assert!(!shaped.degraded);
+    }
+
+    #[test]
+    fn fold_content_before_call_is_kept() {
+        let shaped = evs(vec![
+            Ev::Content("Let me check.".to_string()),
+            Ev::ToolCallStart { index: 0, name: "f".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "{}".to_string() },
+            Ev::ToolCallEnd { index: 0 },
+        ]);
+        assert_eq!(shaped.calls.len(), 1);
+        assert_eq!(shaped.content.as_deref(), Some("Let me check."));
+    }
+
+    #[test]
+    fn fold_interstitial_text_kept_wire_deviation_from_reference() {
+        // The training-oriented reference parser DISCARDS text between calls;
+        // the wire deliberately keeps it — clients benefit from the commentary.
+        let shaped = evs(vec![
+            Ev::ToolCallStart { index: 0, name: "f1".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "{\"x\": 1}".to_string() },
+            Ev::ToolCallEnd { index: 0 },
+            Ev::Content("now the second".to_string()),
+            Ev::ToolCallStart { index: 1, name: "f2".to_string() },
+            Ev::ToolCallArgs { index: 1, fragment: "{\"y\": 2}".to_string() },
+            Ev::ToolCallEnd { index: 1 },
+        ]);
+        assert_eq!(shaped.calls.len(), 2, "both calls must survive");
+        assert_eq!(shaped.calls[0].name, "f1");
+        assert_eq!(shaped.calls[1].name, "f2");
+        assert!(
+            shaped.content.as_deref().unwrap_or("").contains("now the second"),
+            "interstitial content must reach the wire: {:?}",
+            shaped.content
+        );
+    }
+
+    #[test]
+    fn fold_reasoning_separated_from_content() {
+        let shaped = evs(vec![
+            Ev::Reasoning("deep thought".to_string()),
+            Ev::Content("the answer".to_string()),
+        ]);
+        assert_eq!(shaped.reasoning.as_deref(), Some("deep thought"));
+        assert_eq!(shaped.content.as_deref(), Some("the answer"));
+        assert!(shaped.calls.is_empty());
+    }
+
+    #[test]
+    fn fold_invalid_args_json_degrades_not_ships() {
+        // A fragment sequence that fails JSON validation must never reach the
+        // wire as-is — degradation is the honest outcome.
+        let shaped = evs(vec![
+            Ev::ToolCallStart { index: 0, name: "f".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "{not json".to_string() },
+            Ev::ToolCallEnd { index: 0 },
+        ]);
+        assert!(shaped.degraded, "invalid args must flag degradation");
+        assert!(shaped.calls.is_empty(), "invalid call must not ship");
+    }
+
+    #[test]
+    fn fold_error_event_flags_degradation() {
+        let shaped = evs(vec![
+            Ev::ToolCallStart { index: 0, name: "f".to_string() },
+            Ev::ToolCallError { index: 0, message: "bad markup".to_string() },
+        ]);
+        assert!(shaped.degraded);
+        assert!(shaped.calls.is_empty());
+    }
+
+    #[test]
+    fn fold_empty_reasoning_is_none() {
+        let shaped = evs(vec![Ev::Content("plain".to_string())]);
+        assert!(shaped.reasoning.is_none());
+        assert_eq!(shaped.content.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn fold_whitespace_only_content_with_calls_is_null() {
+        let shaped = evs(vec![
+            Ev::Content("  ".to_string()),
+            Ev::ToolCallStart { index: 0, name: "f".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "{}".to_string() },
+            Ev::ToolCallEnd { index: 0 },
+        ]);
+        assert!(shaped.content.is_none(), "whitespace-only content with calls -> null");
+    }
+
+    #[test]
+    fn fold_key_order_in_args_preserved_as_emitted() {
+        // Python-oracle key order (insertion) must survive to the wire — the
+        // fragment concatenation is byte-preserving by construction.
+        let shaped = evs(vec![
+            Ev::ToolCallStart { index: 0, name: "f".to_string() },
+            Ev::ToolCallArgs { index: 0, fragment: "{\"z\": 1, \"a\": 2}".to_string() },
+            Ev::ToolCallEnd { index: 0 },
+        ]);
+        assert_eq!(shaped.calls[0].arguments, "{\"z\": 1, \"a\": 2}");
     }
 }
