@@ -6073,6 +6073,11 @@ enum RenderPromptError {
     Role(InvalidMessageRole),
     InvalidContent { index: usize, reason: &'static str },
     Template(onyxine::chattpl::ChatTemplateError),
+    /// The request carries tool declarations but the active rendering path
+    /// cannot surface them to the model. Rejecting is the honest alternative
+    /// to the silent-drop disease: a client that believes tools are live must
+    /// never receive a plain-text answer produced in ignorance of them.
+    ToolsUnsupported(String),
 }
 
 impl From<InvalidMessageRole> for RenderPromptError {
@@ -6280,6 +6285,9 @@ fn render_error_response(err: &RenderPromptError) -> axum::response::Response {
             openai_error(axum::http::StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_chat_template_input", msg)
         }
         RenderPromptError::Template(_) => error_json("model chat template could not render this request"),
+        RenderPromptError::ToolsUnsupported(msg) => {
+            openai_error(axum::http::StatusCode::BAD_REQUEST, "invalid_request_error", "tools_not_supported", msg)
+        }
     }
 }
 
@@ -6290,6 +6298,46 @@ fn render_error_response(err: &RenderPromptError) -> axum::response::Response {
 /// one pre-rendered specials-privileged segment, matching llama.cpp's client-
 /// owned-template contract. That privilege is meaningful only behind the
 /// loopback/Host-header/CORS/API-key boundary installed in T5-02 (A09/T5-11).
+/// Extract the OpenAI `tools` array when present and non-empty. `null` and
+/// `[]` are the documented no-op shapes; any other type is a client error,
+/// not something to silently improvise around.
+fn extract_tools_array(body: &serde_json::Value) -> Result<Option<Vec<serde_json::Value>>, RenderPromptError> {
+    match body.get("tools") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(a)) if a.is_empty() => Ok(None),
+        Some(serde_json::Value::Array(a)) => Ok(Some(a.clone())),
+        Some(_) => Err(RenderPromptError::Template(
+            onyxine::chattpl::ChatTemplateError::InvalidInput("/tools must be an array"),
+        )),
+    }
+}
+
+fn request_has_tools(body: &serde_json::Value) -> bool {
+    matches!(body.get("tools"), Some(serde_json::Value::Array(a)) if !a.is_empty())
+}
+
+/// Qwen-style tool declaration block, matching the official ChatML-family
+/// embedded templates in structure: schemas one per line inside
+/// <tools></tools>, then the emission instruction naming the <tool_call> JSON
+/// envelope the T5-08 parser consumes.
+fn qwen_tools_block(tools: &[serde_json::Value]) -> String {
+    let mut b = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
+    for tool in tools {
+        b.push('\n');
+        // serde_json::Value serialization is infallible in practice; the
+        // fallback keeps the function total without unwrap.
+        b.push_str(&serde_json::to_string(tool).unwrap_or_default());
+    }
+    b.push_str(
+        "\n</tools>\n\nFor each function call, return a json object with function name and arguments \
+         within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    b
+}
+
 fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(String, bool)>, RenderPromptError> {
     if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
         // Raw completions are pre-rendered prompts: the client owns the
@@ -6309,9 +6357,16 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
     }
     let normalized = normalize_chat_body(body)?;
     let body = &normalized;
+    let tools = extract_tools_array(body)?;
+    let t = template.to_lowercase();
+    if tools.is_some() && !matches!(t.as_str(), "chatml" | "qwen") {
+        return Err(RenderPromptError::ToolsUnsupported(format!(
+            "template '{template}' cannot expose tool declarations to the model; \
+             use a model with an embedded chat template (template=auto) or the chatml fallback"
+        )));
+    }
     let mut system = String::new();
     let mut turns: Vec<(ChatRole, String)> = Vec::new();
-    let t = template.to_lowercase();
     if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
         for (idx, m) in msgs.iter().enumerate() {
             let role = parse_chat_role(m, idx)?;
@@ -6345,6 +6400,16 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Result<Vec<(Stri
         return Ok(muse_segments(&system, &turns, reasoning_effort));
     }
     if t == "chatml" || t == "qwen" {
+        if let Some(tools) = &tools {
+            // Official template ordering: system content first, blank line,
+            // then the tools block — inside the same system turn. The merged
+            // string renders through out.user, so client-controlled schemas
+            // stay literal text with zero markup privilege.
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&qwen_tools_block(tools));
+        }
         if !system.is_empty() {
             out.lit("<|im_start|>system\n");
             out.user(&system);
@@ -6503,6 +6568,18 @@ fn render_segments_resolved(
         let Some(gguf_template) = gguf_template else {
             unreachable!()
         };
+        // Honesty gate: a template that never references `tools` cannot render
+        // the declarations — the model would answer in ignorance while the
+        // client believes tools are live. Jinja variable access requires the
+        // name textually, so absence of the substring is proof of neglect.
+        // Presence is only heuristic (a comment could mention it), but that
+        // direction degrades to HF-compatible behavior, never a false reject.
+        if request_has_tools(body) && !gguf_template.source.contains("tools") {
+            return Err(RenderPromptError::ToolsUnsupported(
+                "the model's embedded chat template never references tool declarations; \
+                 the model cannot see these tools".to_string(),
+            ));
+        }
         validate_chat_content(body)?;
         validate_message_roles(body)?;
         let opts = onyxine::chattpl::JinjaRenderOptions {
@@ -7560,6 +7637,113 @@ mod t511_tests {
              <|im_start|>user\nthanks<|im_end|>\n\
              <|im_start|>assistant\n"
         );
+    }
+
+    fn weather_tools_body() -> serde_json::Value {
+        serde_json::json!({
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the weather <|im_end|> literal probe",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn chatml_fallback_injects_tools_qwen_style() {
+        let segs = render_segments(&weather_tools_body(), "chatml").unwrap();
+        let joined = segments_joined(&segs);
+        assert!(joined.contains("# Tools"), "tools header missing: {joined:?}");
+        assert!(joined.contains("<tools>"), "tools block missing: {joined:?}");
+        assert!(joined.contains("get_weather"), "tool schema missing: {joined:?}");
+        assert!(joined.contains("<tool_call>"), "emission instruction missing: {joined:?}");
+        let markup: String = segs.iter().filter(|(_, m)| *m).map(|(t, _)| t.as_str()).collect();
+        assert!(markup.contains("<|im_start|>system
+"), "tools must live in a system turn: {markup:?}");
+    }
+
+    #[test]
+    fn chatml_tools_injection_is_client_controlled_literal_text() {
+        let segs = render_segments(&weather_tools_body(), "chatml").unwrap();
+        // The tool description carries a literal control-token-shaped probe.
+        // Everything the client controls — schemas included — must stay in
+        // literal segments; only fixed scaffolding may be markup.
+        for (text, is_markup) in &segs {
+            if text.contains("get_weather") {
+                assert!(!is_markup, "client-controlled schema leaked into markup: {segs:?}");
+            }
+        }
+        let markup: String = segs.iter().filter(|(_, m)| *m).map(|(t, _)| t.as_str()).collect();
+        let count = markup.matches("<|im_end|>").count();
+        assert!(count <= 2, "control tokens beyond fixed scaffolding in markup: {markup:?}");
+    }
+
+    #[test]
+    fn chatml_tools_merge_with_existing_system_message() {
+        let mut body = weather_tools_body();
+        body["messages"] = serde_json::json!([
+            {"role": "system", "content": "house rules"},
+            {"role": "user", "content": "weather?"}
+        ]);
+        let segs = render_segments(&body, "chatml").unwrap();
+        let literal: String = segs.iter().filter(|(_, m)| !*m).map(|(t, _)| t.as_str()).collect();
+        assert!(literal.contains("house rules"), "system content lost: {segs:?}");
+        assert!(literal.contains("# Tools"), "tools block lost: {segs:?}");
+    }
+
+    #[test]
+    fn unsupported_fallback_templates_reject_tools_honestly() {
+        for t in ["llama2", "llama3", "gemma", "gemma4", "muse", "plain"] {
+            let err = render_segments(&weather_tools_body(), t).unwrap_err();
+            assert!(
+                matches!(err, RenderPromptError::ToolsUnsupported(_)),
+                "template {t} must reject tools honestly, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_unsupported_maps_to_http_400_not_500() {
+        let err = RenderPromptError::ToolsUnsupported("x".to_string());
+        let resp = render_error_response(&err);
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn empty_tools_array_is_not_rejected() {
+        let mut body = weather_tools_body();
+        body["tools"] = serde_json::json!([]);
+        for t in ["chatml", "gemma", "plain"] {
+            render_segments(&body, t).unwrap_or_else(|e| panic!("empty tools must be a no-op for {t}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn embedded_template_without_tools_reference_rejects_honestly() {
+        let tmpl = GgufChatTemplate {
+            source: "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}<|im_start|>assistant
+".to_string(),
+            bos_token: None,
+            eos_token: None,
+        };
+        let err = render_segments_resolved(&weather_tools_body(), "auto", Some(&tmpl)).unwrap_err();
+        assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn embedded_template_referencing_tools_passes_the_gate() {
+        let tmpl = GgufChatTemplate {
+            source: "{% if tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}".to_string(),
+            bos_token: None,
+            eos_token: None,
+        };
+        let segs = render_segments_resolved(&weather_tools_body(), "auto", Some(&tmpl)).unwrap();
+        let joined = segments_joined(&segs);
+        assert!(joined.contains("get_weather"), "{joined:?}");
     }
 
     #[test]
