@@ -761,6 +761,447 @@ pub fn render_qwen4_string(
         .collect())
 }
 
+
+// ---------------------------------------------------------------------------
+// Parse side: assistant response parsing strictly by control-token IDs
+// (mirrors `parse_assistant_response_ids`). Never re-encode text; boundaries
+// are control token ids resolved dynamically through the tokenizer.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Qwen4ParseError {
+    /// A control tag did not resolve to exactly one token id, or ids collide.
+    ControlResolution(String),
+    /// A think or tool block never closed.
+    IncompleteBlock(String),
+    /// Tool-call body does not match the function/parameter markup shape.
+    InvalidMarkup(String),
+}
+
+impl std::fmt::Display for Qwen4ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ControlResolution(m) | Self::IncompleteBlock(m) | Self::InvalidMarkup(m) => {
+                write!(f, "{m}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Qwen4ParseError {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedQwen4ToolCall {
+    pub name: String,
+    /// Ordered argument map (preserve_order). Values are typed JSON where the
+    /// parameter text was strict-valid JSON, strings otherwise.
+    pub arguments: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParsedQwen4Response {
+    pub reasoning_content: Option<String>,
+    pub content: Option<String>,
+    pub tool_calls: Vec<ParsedQwen4ToolCall>,
+}
+
+/// Resolved control token ids for the model's tokenizer.
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen4ControlIds {
+    pub think_open: u32,
+    pub think_close: u32,
+    pub tool_call_open: u32,
+    pub tool_call_close: u32,
+    pub im_end: u32,
+}
+
+/// Resolve the five protocol control ids dynamically — the reference requires
+/// each tag to encode to exactly one token and all five to be distinct.
+pub fn resolve_control_ids(
+    tok: &crate::tokenizer::Tokenizer,
+) -> std::result::Result<Qwen4ControlIds, Qwen4ParseError> {
+    let resolve = |tag: &str| -> std::result::Result<u32, Qwen4ParseError> {
+        let ids = tok.encode_specials(tag);
+        if ids.len() != 1 {
+            return Err(Qwen4ParseError::ControlResolution(format!(
+                "{tag:?} must encode to one control token id, got {}",
+                ids.len()
+            )));
+        }
+        Ok(ids[0])
+    };
+    let ids = Qwen4ControlIds {
+        think_open: resolve(THINK_O)?,
+        think_close: resolve(THINK_C)?,
+        tool_call_open: resolve(TOOL_CALL_O)?,
+        tool_call_close: resolve(TOOL_CALL_C)?,
+        im_end: resolve(IM_END)?,
+    };
+    let all = [
+        ids.think_open,
+        ids.think_close,
+        ids.tool_call_open,
+        ids.tool_call_close,
+        ids.im_end,
+    ];
+    let distinct: std::collections::HashSet<u32> = all.iter().copied().collect();
+    if distinct.len() != all.len() {
+        return Err(Qwen4ParseError::ControlResolution(
+            "protocol control token ids must be distinct".to_string(),
+        ));
+    }
+    Ok(ids)
+}
+
+fn decode_slice(tok: &crate::tokenizer::Tokenizer, ids: &[u32]) -> String {
+    // Lossless byte concatenation first, UTF-8 validation after — token
+    // boundaries can split multibyte sequences; never decode token-by-token.
+    String::from_utf8_lossy(&tok.decode_bytes(ids)).into_owned()
+}
+
+fn toolcall_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            "(?s)\\A<tool_call>\\r?\\n<function=(.*?)>\\r?\\n(.*?)</function>\\r?\\n</tool_call>\\z",
+        )
+        .expect("toolcall regex compiles")
+    })
+}
+
+fn parameter_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new("(?s)(?:^|\\r?\\n)<parameter=(.*?)>\\r?\\n(.*?)\\r?\\n</parameter>")
+            .expect("parameter regex compiles")
+    })
+}
+
+/// Parse one decoded tool-call body (the text between the control tokens,
+/// including the canonical `<function=...>` markup) into name + ordered
+/// arguments. Exposed for the T5-08 serve-layer dialect dispatch.
+pub fn parse_qwen4_tool_body(
+    open_close_wrapped: &str,
+) -> std::result::Result<ParsedQwen4ToolCall, Qwen4ParseError> {
+    let caps = toolcall_re()
+        .captures(open_close_wrapped)
+        .ok_or_else(|| {
+            Qwen4ParseError::InvalidMarkup(
+                "invalid tool-call function/parameter markup".to_string(),
+            )
+        })?;
+    let name = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+    let body = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+    let mut arguments = serde_json::Map::new();
+    for p in parameter_re().captures_iter(body) {
+        let key = p.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+        let value = p.get(2).map(|m| m.as_str()).unwrap_or("");
+        // Strict JSON first (serde_json rejects NaN/Infinity — by design this
+        // keeps the OpenAI wire output valid); raw string fallback otherwise.
+        let parsed = serde_json::from_str::<Value>(value)
+            .unwrap_or(Value::String(value.to_string()));
+        arguments.insert(key, parsed);
+    }
+    Ok(ParsedQwen4ToolCall { name, arguments })
+}
+
+/// Parse assistant response token ids strictly by control-token boundaries.
+/// `ids` must include the assistant prefill (`<think>` or `<think></think>`)
+/// from the generation prompt tail, exactly like the reference function.
+/// Text between tool calls and after the last one is discarded — reference
+/// behavior, not a bug (see T5-12 spec revision 1).
+pub fn parse_qwen4_response_tokens(
+    token_ids: &[u32],
+    tok: &crate::tokenizer::Tokenizer,
+) -> std::result::Result<ParsedQwen4Response, Qwen4ParseError> {
+    let controls = resolve_control_ids(tok)?;
+    let mut ids: &[u32] = token_ids;
+    if let Some(pos) = ids.iter().position(|&t| t == controls.im_end) {
+        ids = &ids[..pos];
+    }
+
+    let close_after = |tag_id: u32,
+                       start: usize,
+                       tag: &str|
+     -> std::result::Result<usize, Qwen4ParseError> {
+        ids[start..]
+            .iter()
+            .position(|&t| t == tag_id)
+            .map(|p| start + p)
+            .ok_or_else(|| {
+                Qwen4ParseError::IncompleteBlock(format!(
+                    "incomplete assistant block: missing {tag} control id"
+                ))
+            })
+    };
+
+    let mut result = ParsedQwen4Response::default();
+    let mut start = 0usize;
+    if !ids.is_empty() && ids[0] == controls.think_open {
+        let close = close_after(controls.think_close, 1, "</think>")?;
+        result.reasoning_content = Some(decode_slice(tok, &ids[1..close]));
+        start = close + 1;
+    }
+
+    let first = ids[start..]
+        .iter()
+        .position(|&t| t == controls.tool_call_open)
+        .map(|p| start + p)
+        .unwrap_or(ids.len());
+    let prefix = decode_slice(tok, &ids[start..first]);
+    result.content = if prefix.is_empty() { None } else { Some(prefix) };
+    if first == ids.len() {
+        return Ok(result);
+    }
+
+    let mut pos = first;
+    while pos < ids.len() {
+        let close = close_after(controls.tool_call_close, pos + 1, "</tool_call>")?;
+        let inner = decode_slice(tok, &ids[pos + 1..close]);
+        let wrapped = format!("{TOOL_CALL_O}{inner}{TOOL_CALL_C}");
+        let call = parse_qwen4_tool_body(&wrapped)?;
+        result.tool_calls.push(call);
+        // Jump to the next opening token, discarding any interstitial text —
+        // this is exact reference behavior.
+        pos = ids[close + 1..]
+            .iter()
+            .position(|&t| t == controls.tool_call_open)
+            .map(|p| close + 1 + p)
+            .unwrap_or(ids.len());
+    }
+    Ok(result)
+}
+
+
+// ---------------------------------------------------------------------------
+// Streaming wrapper: incremental events over the same control-id boundaries.
+// Tool blocks buffer until close (arguments then emit as a burst of
+// per-parameter fragments); reasoning/content text streams incrementally with
+// UTF-8 tail holdback. Because bytes are appended per-token and parsing is
+// id-driven, chunk-invariance holds by construction — the random-split tests
+// prove it rather than assume it.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Qwen4StreamEvent {
+    Reasoning(String),
+    Content(String),
+    ToolCallStart { index: usize, name: String },
+    /// One fragment of the OpenAI-wire JSON arguments string. Concatenating
+    /// all fragments of a call in order yields the complete JSON object text.
+    ToolCallArgs { index: usize, fragment: String },
+    ToolCallEnd { index: usize },
+    /// The block closed but failed markup validation — the serve layer owns
+    /// the degradation decision (surface as content or error frame).
+    ToolCallError { index: usize, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StreamState {
+    Start,
+    Think,
+    Content,
+    ToolCall,
+    Done,
+}
+
+pub struct Qwen4StreamParser {
+    controls: Qwen4ControlIds,
+    state: StreamState,
+    /// Raw bytes of the current text region; the valid UTF-8 prefix emits
+    /// incrementally, the incomplete tail waits for more bytes.
+    text_bytes: Vec<u8>,
+    /// Ids collected inside the current tool block (between the control tags).
+    tool_buf_ids: Vec<u32>,
+    call_index: usize,
+}
+
+impl Qwen4StreamParser {
+    pub fn new(controls: Qwen4ControlIds) -> Self {
+        Self {
+            controls,
+            state: StreamState::Start,
+            text_bytes: Vec::new(),
+            tool_buf_ids: Vec::new(),
+            call_index: 0,
+        }
+    }
+
+    /// Push generated ids (any batching). The assistant-prefill ids from the
+    /// generation prompt tail (`<think>` or `<think></think>`) must be pushed
+    /// first, exactly like the one-shot parser expects them in the input.
+    pub fn push(&mut self, ids: &[u32], tok: &crate::tokenizer::Tokenizer) -> Vec<Qwen4StreamEvent> {
+        let mut out = Vec::new();
+        for &id in ids {
+            self.push_one(id, tok, &mut out);
+        }
+        out
+    }
+
+    fn push_one(&mut self, id: u32, tok: &crate::tokenizer::Tokenizer, out: &mut Vec<Qwen4StreamEvent>) {
+        if id == self.controls.im_end {
+            self.flush_text(tok, out);
+            self.state = StreamState::Done;
+            return;
+        }
+        if self.state == StreamState::Done {
+            return;
+        }
+        match self.state {
+            StreamState::Start => {
+                if id == self.controls.think_open {
+                    self.state = StreamState::Think;
+                } else if id == self.controls.tool_call_open {
+                    self.begin_call();
+                } else if id == self.controls.think_close {
+                    // Stray close with no open: ignore defensively.
+                } else {
+                    self.state = StreamState::Content;
+                    self.text_bytes.extend_from_slice(&tok.decode_bytes(&[id]));
+                    self.emit_text_prefix(false, out);
+                }
+            }
+            StreamState::Think => {
+                if id == self.controls.think_close {
+                    self.flush_text_reasoning(out);
+                    self.state = StreamState::Content;
+                } else {
+                    self.text_bytes.extend_from_slice(&tok.decode_bytes(&[id]));
+                    self.emit_text_prefix(true, out);
+                }
+            }
+            StreamState::Content => {
+                if id == self.controls.tool_call_open {
+                    self.flush_text_content(out);
+                    self.begin_call();
+                } else {
+                    self.text_bytes.extend_from_slice(&tok.decode_bytes(&[id]));
+                    self.emit_text_prefix(false, out);
+                }
+            }
+            StreamState::ToolCall => {
+                if id == self.controls.tool_call_close {
+                    self.close_call(tok, out);
+                } else {
+                    self.tool_buf_ids.push(id);
+                }
+            }
+            StreamState::Done => {}
+        }
+    }
+
+    fn begin_call(&mut self) {
+        self.state = StreamState::ToolCall;
+        self.tool_buf_ids.clear();
+    }
+
+    fn close_call(&mut self, tok: &crate::tokenizer::Tokenizer, out: &mut Vec<Qwen4StreamEvent>) {
+        let index = self.call_index;
+        self.call_index += 1;
+        self.state = StreamState::Content;
+        let inner = decode_slice(tok, &self.tool_buf_ids);
+        self.tool_buf_ids.clear();
+        let wrapped = format!("{TOOL_CALL_O}{inner}{TOOL_CALL_C}");
+        match parse_qwen4_tool_body(&wrapped) {
+            Ok(call) => {
+                out.push(Qwen4StreamEvent::ToolCallStart {
+                    index,
+                    name: call.name,
+                });
+                let mut first = true;
+                for (k, v) in &call.arguments {
+                    let mut fragment = String::new();
+                    fragment.push_str(if first { "{" } else { "," });
+                    first = false;
+                    write_python_json_string(&mut fragment, k, false);
+                    fragment.push(':');
+                    // Values already typed: strict-JSON text stays verbatim
+                    // through the Value round-trip; strings escape canonically.
+                    fragment.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+                    out.push(Qwen4StreamEvent::ToolCallArgs { index, fragment });
+                }
+                out.push(Qwen4StreamEvent::ToolCallArgs {
+                    index,
+                    fragment: if first { "{}".to_string() } else { "}".to_string() },
+                });
+                out.push(Qwen4StreamEvent::ToolCallEnd { index });
+            }
+            Err(e) => {
+                out.push(Qwen4StreamEvent::ToolCallError {
+                    index,
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Emit the longest valid UTF-8 prefix of the pending text bytes, keeping
+    /// the incomplete tail (a multibyte sequence can straddle token edges).
+    fn emit_text_prefix(&mut self, reasoning: bool, out: &mut Vec<Qwen4StreamEvent>) {
+        if self.text_bytes.is_empty() {
+            return;
+        }
+        let (valid, invalid_len) = match std::str::from_utf8(&self.text_bytes) {
+            Ok(_) => (self.text_bytes.len(), 0),
+            Err(e) => (e.valid_up_to(), e.error_len().unwrap_or(0)),
+        };
+        // error_len Some means the bytes are truly invalid (never completing)
+        // — emit through them lossily instead of blocking the stream forever;
+        // None means an incomplete tail that more bytes may complete — hold.
+        let emit_len = valid + invalid_len;
+        if emit_len == 0 {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.text_bytes[..emit_len]).into_owned();
+        self.text_bytes.drain(..emit_len);
+        if text.is_empty() {
+            return;
+        }
+        if reasoning {
+            out.push(Qwen4StreamEvent::Reasoning(text));
+        } else {
+            out.push(Qwen4StreamEvent::Content(text));
+        }
+    }
+
+    fn flush_text_reasoning(&mut self, out: &mut Vec<Qwen4StreamEvent>) {
+        if !self.text_bytes.is_empty() {
+            let text = String::from_utf8_lossy(&self.text_bytes).into_owned();
+            self.text_bytes.clear();
+            if !text.is_empty() {
+                out.push(Qwen4StreamEvent::Reasoning(text));
+            }
+        }
+    }
+
+    fn flush_text_content(&mut self, out: &mut Vec<Qwen4StreamEvent>) {
+        if !self.text_bytes.is_empty() {
+            let text = String::from_utf8_lossy(&self.text_bytes).into_owned();
+            self.text_bytes.clear();
+            if !text.is_empty() {
+                out.push(Qwen4StreamEvent::Content(text));
+            }
+        }
+    }
+
+    fn flush_text(&mut self, tok: &crate::tokenizer::Tokenizer, out: &mut Vec<Qwen4StreamEvent>) {
+        let _ = tok;
+        match self.state {
+            StreamState::Think => self.flush_text_reasoning(out),
+            _ => self.flush_text_content(out),
+        }
+    }
+
+    /// Terminal flush when the stream ends without `<|im_end|>` (truncation,
+    /// error paths). Returns the remaining events.
+    pub fn finish(&mut self, tok: &crate::tokenizer::Tokenizer) -> Vec<Qwen4StreamEvent> {
+        let mut out = Vec::new();
+        self.flush_text(tok, &mut out);
+        self.state = StreamState::Done;
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
