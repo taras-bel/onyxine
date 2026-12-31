@@ -261,7 +261,7 @@ fn shortest_python_float_digits(value: f64) -> (String, i32) {
     (digit_string(&digits), exp)
 }
 
-fn format_python_float(value: f64) -> String {
+pub(crate) fn format_python_float(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -320,7 +320,7 @@ fn format_python_float(value: f64) -> String {
     out
 }
 
-fn write_python_json_string(out: &mut String, value: &str, ensure_ascii: bool) {
+pub(crate) fn write_python_json_string(out: &mut String, value: &str, ensure_ascii: bool) {
     out.push('"');
     for c in value.chars() {
         match c {

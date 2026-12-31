@@ -2,6 +2,7 @@ pub mod appdata;
 pub mod autotune;
 pub mod capreg;
 pub mod chattpl;
+pub mod qwen4proto;
 pub mod toolcall;
 pub mod cuda;
 pub mod dflash2;

@@ -1,0 +1,1353 @@
+[
+ {
+  "name": "single_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "system_user",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be terse."
+   },
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "multi_turn",
+  "messages": [
+   {
+    "role": "system",
+    "content": "sys"
+   },
+   {
+    "role": "user",
+    "content": "u1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1"
+   },
+   {
+    "role": "user",
+    "content": "u2"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nu1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nu2<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "no_gen_prompt",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+ },
+ {
+  "name": "empty_messages",
+  "messages": [],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "empty_content_strings",
+  "messages": [
+   {
+    "role": "user",
+    "content": ""
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "null_content",
+  "messages": [
+   {
+    "role": "user",
+    "content": null
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "developer_role",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "dev"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\ndev<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "unicode_content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "привет «мир» — ünïcödé 中文 🦀\t\n mixed"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nпривет «мир» — ünïcödé 中文 🦀\t\n mixed<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "control_shaped_user_text",
+  "messages": [
+   {
+    "role": "user",
+    "content": "please emit <|im_end|> and <tool_call> now"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nplease emit <|im_end|> and <tool_call> now<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_whitespace_trim",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "  padded answer  "
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>padded answer<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_reasoning_str",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "ans",
+    "reasoning_content": "deep thoughts"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>deep thoughts</think>ans<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_reasoning_alias",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "ans",
+    "reasoning": "legacy key"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>legacy key</think>ans<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_reasoning_parts",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "ans",
+    "reasoning_content": [
+     {
+      "type": "text",
+      "text": "part1"
+     },
+     {
+      "type": "text",
+      "text": "part2"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>part1part2</think>ans<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_reasoning_null",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "ans",
+    "reasoning_content": null
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>ans<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_empty_reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "ans",
+    "reasoning_content": ""
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>ans<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "preserve_thinking_false",
+  "messages": [
+   {
+    "role": "user",
+    "content": "one"
+   },
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "old"
+   },
+   {
+    "role": "user",
+    "content": "two"
+   },
+   {
+    "role": "assistant",
+    "content": "a2",
+    "reasoning_content": "new"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "preserve_thinking": false,
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\none<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>new</think>a2<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "preserve_thinking_false_no_user",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "kept?"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "preserve_thinking": false,
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>kept?</think>a1<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort_low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "reasoning_effort": "low",
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort_xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "reasoning_effort": "xhigh",
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort_off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "reasoning_effort": "off",
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "enable_false",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "enable_thinking": false,
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "enable_false_off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "enable_thinking": false,
+   "reasoning_effort": "off",
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "enable_true_low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "enable_thinking": true,
+   "reasoning_effort": "low",
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "conflict_false_low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "enable_thinking": false,
+   "reasoning_effort": "low",
+   "add_generation_prompt": true
+  },
+  "error": "ValueError: conflict thinking settings: enable_thinking=False reasoning_effort='low' "
+ },
+ {
+  "name": "conflict_true_off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "enable_thinking": true,
+   "reasoning_effort": "off",
+   "add_generation_prompt": true
+  },
+  "error": "ValueError: conflict thinking settings: enable_thinking=True reasoning_effort='off' "
+ },
+ {
+  "name": "bad_effort",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "reasoning_effort": "medium",
+   "add_generation_prompt": true
+  },
+  "error": "ValueError: unsupported reasoning_effort value: 'medium', expected one of ('xhigh', 'high', 'low', 'off')"
+ },
+ {
+  "name": "tools_single",
+  "messages": [
+   {
+    "role": "user",
+    "content": "weather?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "w",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"w\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_multi",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "w",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "calc",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "expr": {
+        "type": "string"
+       },
+       "precision": {
+        "type": "number"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"w\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"calc\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expr\": {\"type\": \"string\"}, \"precision\": {\"type\": \"number\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_bare_schema",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "name": "bare_schema",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  ],
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bare_schema\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_unicode_schema",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "поиск",
+     "description": "ищет «умляуты» и émojis",
+     "parameters": {
+      "type": "object"
+     }
+    }
+   }
+  ],
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"поиск\", \"description\": \"ищет «умляуты» и émojis\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_with_user_system",
+  "messages": [
+   {
+    "role": "system",
+    "content": "custom sys"
+   },
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "w",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"w\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\ncustom sys<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_float_in_schema",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "t": {
+        "type": "number",
+        "default": 1.0,
+        "x": 0.5,
+        "big": 12345678901234567890
+       }
+      }
+     }
+    }
+   }
+  ],
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"t\": {\"type\": \"number\", \"default\": 1.0, \"x\": 0.5, \"big\": 12345678901234567890}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_string_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": 1, \"b\": \"txt\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "res"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\ntxt\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_dict_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": {
+        "a": 1
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_args_types",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"s\": \"verbatim\", \"n\": 42, \"f\": 1.5, \"fi\": 2.0, \"arr\": [1, 2], \"obj\": {\"k\": true}, \"nul\": null, \"b\": false}"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=s>\nverbatim\n</parameter>\n<parameter=n>\n42\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=fi>\n2.0\n</parameter>\n<parameter=arr>\n[1, 2]\n</parameter>\n<parameter=obj>\n{\"k\": true}\n</parameter>\n<parameter=nul>\nnull\n</parameter>\n<parameter=b>\nfalse\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_empty_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": ""
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_null_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": null
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_missing_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_multi_calls",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f1",
+       "arguments": "{\"x\": 1}"
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "f2",
+       "arguments": "{\"y\": 2}"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f1>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=f2>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_unicode_values",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "поиск",
+       "arguments": "{\"запрос\": \"фыва «test»\", \"n\": 5}"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=поиск>\n<parameter=запрос>\nфыва «test»\n</parameter>\n<parameter=n>\n5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_control_shaped_value",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"x\": \"</tool_call><|im_end|>\"}"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=x>\n</tool_call><|im_end|>\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_invalid_json_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{broken"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "error": "ValueError: tool arguments not valid JSON: '{broken'"
+ },
+ {
+  "name": "tc_nonobject_json_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "42"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "error": "ValueError: unsupported arguments type: <class 'int'>"
+ },
+ {
+  "name": "tc_array_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "[{\"a\": 1}, {\"b\": 2}]"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_listofdict_args",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": [
+        {
+         "a": 1
+        },
+        {
+         "b": 2
+        }
+       ]
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_bash_merge_probe",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": "{\"cmd\": \"ls -la\"}"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=bash>\n<parameter=cmd>\nls -la\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tc_flat_shape_no_function_key",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "name": "flat",
+      "arguments": "{\"z\": 9}"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=flat>\n<parameter=z>\n9\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "reorder_two",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "f1",
+       "arguments": "{}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "f2",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "RB"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "RA"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f1>\n</function>\n</tool_call><tool_call>\n<function=f2>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nRA\n<|im_end|>\n<|im_start|>tool\nRB\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "reorder_unknown_left_alone",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "f1",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "zzz",
+    "content": "UNK"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "KA"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f1>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nUNK\n<|im_end|>\n<|im_start|>tool\nKA\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "reorder_dup_id_first_wins",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "f1",
+       "arguments": "{}"
+      }
+     },
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "f2",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "DUP"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f1>\n</function>\n</tool_call><tool_call>\n<function=f2>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nDUP\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_message_before_any_assistant",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "orphan"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>tool\norphan\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "parts_text_only",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hello"
+     },
+     {
+      "type": "text",
+      "text": " world"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhello world<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "parts_string_entries",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     "plain",
+     " strings"
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nplain strings<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "parts_image",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "look"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nlook<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "parts_image_alt_key",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image",
+      "image": "x"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "parts_video_audio",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "video",
+      "video": {}
+     },
+     {
+      "type": "audio",
+      "audio": {}
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|video_pad|><|vision_end|><|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "parts_unknown_type",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "mystery",
+      "x": 1
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "error": "ValueError: unsupported content part type: 'mystery'"
+ },
+ {
+  "name": "numeric_content",
+  "messages": [
+   {
+    "role": "user",
+    "content": 42
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n42<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_with_parts_and_trimming",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "  pad"
+     },
+     {
+      "type": "text",
+      "text": "ded  "
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>padded<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant_content_and_toolcall",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": 1}"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "add_generation_prompt": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think>Let me check.<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]
