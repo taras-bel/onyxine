@@ -176,11 +176,19 @@ impl ToolCallParser {
             if !self.scan_poisoned && self.scan_in_string {
                 if self.scan_escape {
                     self.scan_escape = false;
+                    // A literal newline or carriage return is invalid JSON
+                    // even directly after a backslash (valid escapes are only
+                    // "\/bfnrtu) — the escape branch must not skip the poison
+                    // check or a malformed string can swallow the close tag.
+                    if b == b'\n' || b == b'\r' {
+                        self.scan_poisoned = true;
+                        self.scan_in_string = false;
+                    }
                 } else {
                     match b {
                         b'\\' => self.scan_escape = true,
                         b'"' => self.scan_in_string = false,
-                        b'\n' => {
+                        b'\n' | b'\r' => {
                             // Literal control character inside string state:
                             // never valid JSON — switch to naive scanning so
                             // the degraded region still ends at a close tag.
@@ -465,6 +473,35 @@ mod tests {
         let ev = run(&[input]);
         assert_eq!(content_of(&ev), input, "{ev:?}");
         assert!(calls_of(&ev).is_empty());
+    }
+
+    #[test]
+    fn newline_after_backslash_still_poisons_string_state() {
+        // A backslash directly before a literal newline does not legitimise
+        // it: valid JSON escapes are only quote/backslash/slash/bfnrtu, so
+        // backslash+newline is just as malformed as a bare newline. If the
+        // escape branch skipped the poison check, string state would
+        // continue past it and the close tag would hide inside the "string",
+        // swallowing everything after it — including well-formed blocks.
+        let input = "<tool_call>{\"name\": \"f\\\nbroken </tool_call><tool_call>{\"name\": \"g\", \"arguments\": {\"x\": 1}}</tool_call>";
+        let ev = run(&[input]);
+        // The malformed block degrades byte-exact; the well-formed one parses.
+        assert_eq!(calls_of(&ev).len(), 1, "{ev:?}");
+        let degraded: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                ToolCallEvent::Content(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(degraded.contains("broken"), "{ev:?}");
+    }
+
+    #[test]
+    fn carriage_return_inside_string_poisons_too() {
+        let input = "<tool_call>{\"name\": \"f\r broken </tool_call><tool_call>{\"name\": \"g\", \"arguments\": {\"x\": 1}}</tool_call>";
+        let ev = run(&[input]);
+        assert_eq!(calls_of(&ev).len(), 1, "{ev:?}");
     }
 
     #[test]

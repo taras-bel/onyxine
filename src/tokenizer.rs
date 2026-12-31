@@ -536,9 +536,14 @@ impl Tokenizer {
             // semantically content structure — reasoning models emit the close
             // tag as this exact token id, and dropping it makes the think
             // boundary invisible to clients (the generation then appears to
-            // be one endless reasoning blob with no answer).
-            let think_text = tok == "<think>" || tok == "</think>";
-            let non_text = if think_text {
+            // be one endless reasoning blob with no answer). `<tool_call>` and
+            // `</tool_call>` are the same class with an even harder consequence:
+            // they ARE the tool-emission dialect, so dropping them strips the
+            // wrapper off the text stream and the parser can never fire —
+            // verified live against Qwen3-30B-A3B emitting bare JSON until the
+            // tags surfaced (T5-08).
+            let structural_text = matches!(tok.as_str(), "<think>" | "</think>" | "<tool_call>" | "</tool_call>");
+            let non_text = if structural_text {
                 false
             } else {
                 match self.token_types.get(id as usize) {
@@ -1038,6 +1043,32 @@ mod tests {
     fn decode_drops_control_but_keeps_angle_text() {
         let t = chatty();
         // Control tokens decode to nothing.
+        assert_eq!(t.decode(&[6, 0, 7]), "a");
+    }
+
+    #[test]
+    fn decode_surfaces_tool_call_tags_as_dialect_bytes() {
+        // <tool_call>/</tool_call> are control-typed in qwen-family vocabs
+        // (type 4, same as <think>) but they ARE the emission dialect: the
+        // model produces the wrapper as single token ids, and dropping their
+        // bytes strips the tags off the text stream — the tool_call parser
+        // then sees bare JSON and can never fire. Verified against real
+        // Qwen3-30B-A3B GGUF: ids 151657/151658 type 4.
+        let mut t = chatty();
+        t.tokens.push("<tool_call>".to_string());
+        t.tokens.push("</tool_call>".to_string());
+        t.token_types.push(4);
+        t.token_types.push(4);
+        let open_id = (t.tokens.len() - 2) as u32;
+        let close_id = (t.tokens.len() - 1) as u32;
+        t.tok_to_id.insert("<tool_call>".to_string(), open_id);
+        t.tok_to_id.insert("</tool_call>".to_string(), close_id);
+        assert_eq!(
+            t.decode(&[open_id, 0, close_id]),
+            "<tool_call>a</tool_call>",
+            "dialect tags must survive decode or parsing can never fire"
+        );
+        // other control tokens still decode to nothing
         assert_eq!(t.decode(&[6, 0, 7]), "a");
     }
 
