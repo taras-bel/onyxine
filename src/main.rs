@@ -6197,6 +6197,13 @@ async fn reshape_error_as_anthropic(resp: axum::response::Response) -> axum::res
         .or_else(|| parsed["message"].as_str())
         .unwrap_or("request failed")
         .to_string();
+    // Client-side overflow detectors key on the stable marker string — the
+    // OpenAI envelope carries it in `error.code`, which the Anthropic shape
+    // has no field for, so it must survive inside the message text itself.
+    let message = match parsed["error"]["code"].as_str() {
+        Some(code) if !code.is_empty() && !message.contains(code) => format!("{message} [{code}]"),
+        _ => message,
+    };
     let error_type = match status.as_u16() {
         429 => "rate_limit_error",
         503 | 529 => "overloaded_error",
@@ -6219,7 +6226,10 @@ async fn q4_anthropic_messages(
     let headers = req.headers().clone();
     let body = match openai_body(req).await {
         Ok(b) => b,
-        Err(_) => return anthropic_invalid("request body must be a JSON object within the size limit"),
+        // The extraction failure already carries the honest status — 413 for
+        // an oversized body, 400 for malformed JSON — and reshaping preserves
+        // it instead of flattening everything into a misleading 400.
+        Err(resp) => return reshape_error_as_anthropic(resp).await,
     };
     // T5-01 contract: never queue work onto a dead or loading driver —
     // the honest answer is 503 before admission, not a stalled generation.
@@ -6280,7 +6290,25 @@ async fn q4_anthropic_messages(
             let _permit_alive = permit;
             let _cancel_alive = cancel_guard;
             let mut rx = rx;
-            while let Some(msg) = rx.recv().await {
+            // Anthropic-flavoured keep-alive: the official `ping` event, not a
+            // bare SSE comment — strict clients parse it as a known frame, and
+            // it only fires after real silence (the timer resets on traffic).
+            let mut ping = tokio::time::interval(std::time::Duration::from_secs(10));
+            ping.tick().await; // first tick completes immediately — skip it
+            loop {
+                let msg = tokio::select! {
+                    m = rx.recv() => match m { Some(m) => m, None => break },
+                    _ = ping.tick() => {
+                        let frame = axum::response::sse::Event::default()
+                            .event("ping")
+                            .data("{\"type\":\"ping\"}");
+                        if frame_tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                ping.reset();
                 let input = match msg {
                     StreamMsg::TokenId(_) => None,
                     StreamMsg::Text(t) => Some(onyxine::api_anthropic::AnthropicIn::Text(t)),
@@ -6308,13 +6336,10 @@ async fn q4_anthropic_messages(
             }
         });
         let stream = tokio_stream::wrappers::ReceiverStream::new(frame_rx);
-        let mut resp = axum::response::sse::Sse::new(stream)
-            .keep_alive(
-                axum::response::sse::KeepAlive::new()
-                    .interval(std::time::Duration::from_secs(10))
-                    .text("keep-alive"),
-            )
-            .into_response();
+        // No axum-level keep-alive here: the forwarder emits the official
+        // Anthropic ping events itself, which strict SDK parsers accept as
+        // first-class frames rather than transport comments.
+        let mut resp = axum::response::sse::Sse::new(stream).into_response();
         if let Some(p) = plan {
             q4_insert_cache_headers(&mut resp, p);
         }
@@ -6384,7 +6409,10 @@ async fn q4_anthropic_count_tokens(
     use axum::response::IntoResponse;
     let body = match openai_body(req).await {
         Ok(b) => b,
-        Err(_) => return anthropic_invalid("request body must be a JSON object within the size limit"),
+        // The extraction failure already carries the honest status — 413 for
+        // an oversized body, 400 for malformed JSON — and reshaping preserves
+        // it instead of flattening everything into a misleading 400.
+        Err(resp) => return reshape_error_as_anthropic(resp).await,
     };
     // count_tokens never generates, so the messages-contract requirement of
     // max_tokens does not apply to it — Anthropic clients legitimately omit
@@ -10447,6 +10475,62 @@ mod t514_tests {
         assert_eq!(json["type"], "error");
         assert_eq!(json["error"]["type"], "invalid_request_error");
         assert!(json["error"]["message"].as_str().unwrap().contains("max_tokens"));
+    }
+
+    /// Build the OpenAI-shaped error envelope exactly as the internal layers
+    /// emit it, then reshape — the matrix entries the spec demands (413/429 +
+    /// the context overflow marker) must survive translation to the client.
+    async fn reshape_of(status: axum::http::StatusCode, body: serde_json::Value, retry_after: Option<&str>) -> (axum::http::StatusCode, serde_json::Value, Option<String>) {
+        use axum::response::IntoResponse;
+        let mut resp = (status, axum::Json(body)).into_response();
+        if let Some(ra) = retry_after {
+            resp.headers_mut().insert("retry-after", ra.parse().unwrap());
+        }
+        let out = reshape_error_as_anthropic(resp).await;
+        let st = out.status();
+        let ra = out.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = axum::body::to_bytes(out.into_body(), 1 << 16).await.unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap(), ra)
+    }
+
+    #[tokio::test]
+    async fn anthropic_reshape_preserves_413_status() {
+        let (st, json, _) = reshape_of(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({"error": {"message": "request body too large — raise --max-body-mb or shrink the prompt", "type": "invalid_request_error", "code": "payload_too_large"}}),
+            None,
+        ).await;
+        assert_eq!(st, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "413 must not flatten into 400");
+        assert_eq!(json["type"], "error");
+        assert!(json["error"]["message"].as_str().unwrap().contains("too large"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_reshape_429_rate_limit_with_retry_after() {
+        let (st, json, ra) = reshape_of(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"error": {"message": "queue full", "type": "rate_limit_error"}}),
+            Some("5"),
+        ).await;
+        assert_eq!(st, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json["error"]["type"], "rate_limit_error");
+        assert_eq!(ra.as_deref(), Some("5"), "retry-after survives for client backoff");
+    }
+
+    #[tokio::test]
+    async fn anthropic_reshape_carries_context_length_marker_in_text() {
+        // Opaline/Claude-style compaction detectors grep the message text for
+        // the stable marker; the OpenAI envelope keeps it in `code`, which the
+        // Anthropic error shape has no field for.
+        let (st, json, _) = reshape_of(
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": {"message": "prompt is 100 tokens plus max_tokens 50 exceeds context length 128 — reduce max_tokens to 28 or less", "type": "invalid_request_error", "code": "context_length_exceeded"}}),
+            None,
+        ).await;
+        assert_eq!(st, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        let msg = json["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("context_length_exceeded"), "marker present in text for client compaction detectors: {msg}");
     }
 
     /// Parse an SSE wire body into (event, json) frames. The keep-alive

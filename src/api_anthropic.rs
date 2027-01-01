@@ -328,8 +328,25 @@ pub fn stop_reason(finish: &str, has_calls: bool) -> &'static str {
 /// Anthropic thinking blocks demand a `signature` string in the SDK types.
 /// The signature is opaque server state at real Anthropic (tamper evidence
 /// for echoed reasoning); local reasoning has nothing to prove, but the
-/// field must exist and validate — an empty string satisfies the type.
+/// field must exist and validate. The streaming block-start frame cannot
+/// carry the real signature yet (the thinking text does not exist at that
+/// point), so it uses this empty placeholder — the SDK types accept it, and
+/// the true content-derived signature arrives in the closing signature_delta.
 pub const THINKING_SIGNATURE: &str = "";
+
+/// Deterministic non-empty opaque signature for locally generated thinking,
+/// exactly the spec-documented scheme: standard base64 of SHA-256 over
+/// `b"onyxine-local-thinking-v1 " + thinking_utf8` — 32 bytes encode to 44
+/// chars with padding. The client is told not to interpret it; it echoes the
+/// string back verbatim on multi-turn, and ingestion never validates it.
+pub fn thinking_signature(thinking: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"onyxine-local-thinking-v1 ");
+    h.update(thinking.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(h.finalize())
+}
 
 /// Shape the non-stream `/v1/messages` response. Content block order mirrors
 /// emission order: thinking first when present, then text, then tool uses.
@@ -340,7 +357,7 @@ pub fn shape_message_response(resp: &NormalizedResponse, model: &str) -> Value {
             content.push(json!({
                 "type": "thinking",
                 "thinking": r,
-                "signature": THINKING_SIGNATURE,
+                "signature": thinking_signature(r),
             }));
         }
     }
@@ -444,6 +461,7 @@ pub struct AnthropicSseShaper {
     open_block: Option<OpenBlock>,
     next_index: usize,
     pending_args: String,
+    pending_thinking: String,
     pending_stop: Option<String>,
     saw_calls: bool,
     errored: bool,
@@ -467,6 +485,7 @@ impl AnthropicSseShaper {
             open_block: None,
             next_index: 0,
             pending_args: String::new(),
+            pending_thinking: String::new(),
             pending_stop: None,
             saw_calls: false,
             errored: false,
@@ -515,12 +534,13 @@ impl AnthropicSseShaper {
             ));
         }
         if block == OpenBlock::Thinking {
+            let thinking = std::mem::take(&mut self.pending_thinking);
             out.push((
                 "content_block_delta",
                 json!({
                     "type": "content_block_delta",
                     "index": index,
-                    "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE},
+                    "delta": {"type": "signature_delta", "signature": thinking_signature(&thinking)},
                 }),
             ));
         }
@@ -579,6 +599,7 @@ impl AnthropicSseShaper {
                     );
                 }
                 if !t.is_empty() {
+                    self.pending_thinking.push_str(&t);
                     self.delta(json!({"type": "thinking_delta", "thinking": t}), &mut out);
                 }
             }
@@ -791,7 +812,11 @@ mod tests {
         assert!(out["id"].as_str().unwrap().starts_with("msg_"));
         let content = out["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "thinking");
-        assert!(content[0].get("signature").is_some(), "signature field mandatory for SDK validation");
+        let sig = content[0]["signature"].as_str().expect("signature field mandatory for SDK validation");
+        assert!(!sig.is_empty(), "spec requires a deterministic NON-EMPTY opaque signature");
+        assert_eq!(sig, thinking_signature("deep thought"), "signature derives from the thinking content");
+        assert_eq!(sig.len(), 44, "base64 of a 32-byte sha256 digest");
+        assert_ne!(sig, thinking_signature("other thought"), "content-dependent, not a constant");
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[2]["type"], "tool_use");
         assert!(content[2]["id"].as_str().unwrap().starts_with("toolu_"));
@@ -889,6 +914,8 @@ mod tests {
         );
         assert_eq!(frames[1].1["content_block"]["type"], "thinking");
         assert_eq!(frames[3].1["delta"]["type"], "signature_delta", "signature delta must immediately precede the thinking block stop");
+        let sig = frames[3].1["delta"]["signature"].as_str().unwrap();
+        assert_eq!(sig, thinking_signature("deep"), "streamed signature covers the accumulated thinking text");
         assert_eq!(frames[3].1["index"], 0);
         assert_eq!(frames[4].1["index"], 0);
         assert_eq!(frames[5].1["content_block"]["type"], "text");
@@ -955,4 +982,37 @@ mod tests {
         assert_eq!(frames.iter().find(|(n, _)| n == "message_delta").unwrap().1["delta"]["stop_reason"], "tool_use");
     }
 
+    #[test]
+    fn thinking_signature_is_valid_base64_and_deterministic() {
+        use base64::Engine;
+        let a = thinking_signature("hello");
+        let b = thinking_signature("hello");
+        assert_eq!(a, b, "deterministic per content");
+        let raw = base64::engine::general_purpose::STANDARD.decode(&a).expect("valid standard base64");
+        assert_eq!(raw.len(), 32, "sha256 digest width");
+    }
+
+    #[test]
+    fn cache_control_blocks_are_accepted_and_ignored() {
+        // Claude Code annotates system and content blocks with cache_control
+        // ephemeral hints; they are prompt-shaping metadata, not content, and
+        // must neither reject the request nor leak into the render.
+        let body = json!({
+            "model": "m", "max_tokens": 10,
+            "system": [
+                {"type": "text", "text": "first", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "second"}
+            ],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                ]}
+            ]
+        });
+        let out = translate_request(&body).expect("cache_control must not reject");
+        let sys = out["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.contains("first"), "system text survives");
+        assert!(!serde_json::to_string(&out).unwrap().contains("cache_control"),
+            "cache_control never enters the internal request");
+    }
 }

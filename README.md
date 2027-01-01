@@ -50,6 +50,55 @@ generic path with varying maturity — treat them as experimental.
 - CPU-only fallback exists for machines without a GPU — usable, but slow
   by nature; the engine is built for GPU-resident decoding.
 
+## Anthropic Messages API
+
+The server speaks the Anthropic wire protocol natively — point Claude Code
+or the official `anthropic` Python SDK at the server root, no proxy needed:
+
+```
+POST /v1/messages            non-stream and SSE streaming (stream: true)
+POST /v1/messages/count_tokens   exact input token count, no generation
+```
+
+Validated end-to-end against the official Python SDK (non-stream, the strict
+`client.messages.stream` aggregator, multi-turn tool-use roundtrips) with a
+real Qwen4-35B model. Facts a client author should know:
+
+- **Backend coverage:** implemented on the `qwen4exp` server (the production
+  model path). The generic serve path for other architectures does not carry
+  these routes yet — they answer 404 there, deliberately, rather than
+  pretending support.
+- **Model field:** any model name is accepted and echoed back verbatim
+  (llama.cpp-style; the loaded local model serves regardless) — Claude Code
+  subagents send Claude model names, and rejecting those would break the
+  agent for no benefit.
+- **Auth:** when `--api-key` is set, both `x-api-key` and
+  `Authorization: Bearer` are accepted on every `/v1/*` route, compared in
+  constant time and never logged.
+- **Thinking blocks:** reasoning is emitted as `thinking` content blocks.
+  The `signature` field is deterministic and opaque — standard base64 of
+  SHA-256 over `b"onyxine-local-thinking-v1\0" + thinking_utf8`. It is not
+  a cryptographic proof (there is nothing to prove locally), it exists
+  because the SDK types require the field; incoming signatures are never
+  validated, so foreign or empty signatures round-trip harmlessly.
+- **Streaming:** strict Anthropic frame order (`message_start` → per-block
+  `content_block_start/delta/stop` → `message_delta` → `message_stop`),
+  `signature_delta` immediately before a thinking block's stop, tool
+  arguments delivered as one complete-JSON `input_json_delta` per block, and
+  official `ping` events after 10 s of silence — the SDK skips them by name,
+  strict parsers stay happy.
+- **Errors:** the Anthropic envelope `{"type":"error","error":{...}}` with
+  honest statuses — 400 `invalid_request_error` (missing `max_tokens`,
+  validation), 401 `authentication_error`, 413 for oversized bodies, 429
+  `rate_limit_error` with `Retry-After` preserved, 503/529 `overloaded_error`
+  when the engine is loading or saturated. Context overflow is a 400 whose
+  message text carries the stable marker `context_length_exceeded` so client
+  compaction detectors trigger.
+- **Tool use:** Anthropic `tools`/`input_schema`/`tool_choice` (including
+  `any` and named forcing) map onto the same grammar-constrained decoding as
+  the OpenAI surface — a `required` call is a hard guarantee, not a prompt
+  suggestion, on the qwen4-native backend.
+
 ## Download & run
 
 Grab `onyxine-x86_64-windows.zip` from Releases, unpack anywhere:
