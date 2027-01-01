@@ -11434,5 +11434,66 @@ mod t517_tests {
         assert_eq!(out[1]["content"][0]["text"], "the answer");
         maybe_dump_sse("reasoning_stream", &raw);
     }
+
+    #[tokio::test]
+    async fn responses_background_and_conversation_reject() {
+        let fx = anthropic_fixture();
+        for (field, value) in [
+            ("background", serde_json::json!(true)),
+            ("conversation", serde_json::json!("conv_1")),
+        ] {
+            let mut body = serde_json::json!({"model": "fake-qwen4", "input": "hi"});
+            body[field] = value;
+            let (status, json) = anthropic_roundtrip(fx.app.clone(), responses_post(body)).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{field}: {json}");
+            assert!(json["error"]["message"].as_str().unwrap().contains(field), "{field} named in rejection: {json}");
+        }
+        // store accepted+ignored both ways — nothing persisted regardless
+        for store in [true, false] {
+            let fx2 = anthropic_fixture();
+            fx2.turns.lock().unwrap().push_back(anthropic_script_ids(&fx2.tok, "ok<|im_end|>"));
+            let body = serde_json::json!({"model": "fake-qwen4", "input": "hi", "store": store, "max_output_tokens": 5});
+            let (status, _json) = anthropic_roundtrip(fx2.app, responses_post(body)).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "store={store} accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_developer_role_renders_as_system_segment() {
+        let fx = anthropic_fixture();
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, "ok<|im_end|>"));
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 5,
+            "input": [
+                {"type": "message", "role": "developer", "content": "always answer briefly"},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        });
+        let (status, _json) = anthropic_roundtrip(fx.app.clone(), responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "developer role accepted");
+        let prompt = fx.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("always answer briefly"), "developer content rendered: {prompt}");
+    }
+
+    #[tokio::test]
+    async fn responses_deep_pipeline_errors_keep_openai_envelope() {
+        // an error from deep in the shared pipeline (here: unknown tool_choice
+        // function rejected by capability enforcement) must surface in the
+        // standard OpenAI error envelope — passthrough, not re-wrapped
+        let fx = anthropic_fixture();
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "input": "hi",
+            "max_output_tokens": 5,
+            "tools": [{"type": "function", "name": "real_tool", "parameters": {"type": "object"}}],
+            "tool_choice": {"type": "function", "name": "nonexistent_tool"}
+        });
+        let (status, json) = anthropic_roundtrip(fx.app.clone(), responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"]["message"].is_string(), "openai envelope shape: {json}");
+        assert!(json["error"].get("type").is_some(), "type field present: {json}");
+        assert!(fx.turns.lock().unwrap().is_empty(), "never reached the driver");
+    }
 }
 

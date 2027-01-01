@@ -154,6 +154,18 @@ pub fn translate_request(body: &Value) -> Result<Value, ResponsesError> {
     if obj.get("previous_response_id").map(|v| !v.is_null()).unwrap_or(false) {
         return err("previous_response_id unsupported: send full input history — the local engine keeps no server-side conversation state");
     }
+    if obj.get("conversation").map(|v| !v.is_null()).unwrap_or(false) {
+        return err("conversation unsupported: send full input history — the local engine keeps no server-side conversation state");
+    }
+    if obj.get("background").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return err("background mode unsupported: the engine has no server-side response storage — run the request in the foreground");
+    }
+    // `store` is accepted either way and ignored: nothing is persisted
+    // regardless, which is exactly what store=false asks for. `include` is
+    // accepted and ignored: the extras it names (encrypted reasoning blobs,
+    // hosted-tool outputs) are artifacts this engine never produces, so the
+    // output honestly omits them — the same answer a conforming server gives
+    // when the extras do not exist.
 
     let mut messages: Vec<Value> = Vec::new();
 
