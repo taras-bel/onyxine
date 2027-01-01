@@ -12,6 +12,7 @@ pub mod engine;
 pub mod envcfg;
 pub mod gemma4;
 pub mod gguf;
+pub mod grammar;
 pub mod hub;
 pub mod hwprobe;
 pub mod gpu;

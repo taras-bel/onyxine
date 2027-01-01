@@ -41,6 +41,7 @@ ureq = { version = "2.12", features = ["tls", "json"] }
 minijinja = { version = "3.1.0", features = ["serde", "json", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system"] }
+llguidance = { version = "1.11.0", default-features = false, features = ["lark"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

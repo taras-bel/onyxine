@@ -240,7 +240,7 @@ impl Tokenizer {
 
     /// Effective GGUF token type with the same conservative angle-bracket
     /// fallback used while constructing the specials table.
-    fn token_type(&self, id: u32) -> u8 {
+    pub fn token_type(&self, id: u32) -> u8 {
         self.token_types
             .get(id as usize)
             .copied()
@@ -569,6 +569,59 @@ impl Tokenizer {
             }
         }
         bytes
+    }
+
+    /// End-of-turn id set (eos/eot metadata plus well-known end-of-turn
+    /// control tokens) — the same ids `is_stop` consults.
+    pub fn stop_ids(&self) -> &[u32] {
+        &self.stop
+    }
+
+    /// Byte representation of every token in the form llguidance's TokTrie
+    /// expects (T2-07). Non-text tokens (types 2|3|4|5 — unknown, control,
+    /// user-defined, unused) become special: their bytes are the literal
+    /// token string in UTF-8 prefixed with the 0xff SPECIAL_TOKEN_MARKER, so
+    /// the grammar treats them as atomic units and ordinary text spelling
+    /// the same string through regular BPE tokens can never collide with
+    /// them. Everything else expands to the raw output bytes exactly as
+    /// decode_bytes renders them — byte-fallback `<0xNN>` to the single
+    /// byte, SPM U+2581 to space, byte-level unicode through byte_rev.
+    /// The 0xff marker byte value is hardcoded in toktrie
+    /// (TokTrie::SPECIAL_TOKEN_MARKER); keep in sync if it ever changes.
+    pub fn trie_token_bytes(&self) -> Vec<Vec<u8>> {
+        const SPECIAL_TOKEN_MARKER: u8 = 0xff;
+        self.tokens
+            .iter()
+            .enumerate()
+            .map(|(i, tok)| {
+                if let Some(hex) = tok.strip_prefix("<0x").and_then(|x| x.strip_suffix('>')) {
+                    if hex.len() == 2 {
+                        if let Ok(b) = u8::from_str_radix(hex, 16) {
+                            return vec![b];
+                        }
+                    }
+                }
+                if matches!(self.token_type(i as u32), 2 | 3 | 4 | 5) {
+                    let mut v = Vec::with_capacity(tok.len() + 1);
+                    v.push(SPECIAL_TOKEN_MARKER);
+                    v.extend_from_slice(tok.as_bytes());
+                    return v;
+                }
+                if self.spm {
+                    return tok.replace('\u{2581}', " ").into_bytes();
+                }
+                let mut bytes = Vec::with_capacity(tok.len());
+                for ch in tok.chars() {
+                    if let Some(&b) = self.byte_rev.get(&ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                bytes
+            })
+            .collect()
     }
 }
 
