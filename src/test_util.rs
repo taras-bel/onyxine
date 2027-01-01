@@ -728,3 +728,54 @@ fn tiny_tokenizer_gguf_with_family_bos(
 pub fn tiny_tokenizer_gguf_with_chat_template(template: &str) -> Vec<u8> {
     tiny_tokenizer_gguf_with_family("llama", "llama", None, Some(template))
 }
+/// Synthetic qwen4-native tokenizer: control tokens of the XML tool-call
+/// protocol as type-3 atoms plus every printable ASCII char as single tokens,
+/// so test scripts encode arbitrary JSON/markup text without a multi-GB
+/// model file. llama spm mechanics mean space encodes as U+2581 — tests
+/// must encode through this tokenizer rather than hand-picking ids,
+/// exactly like production code does.
+pub fn tiny_qwen4_native_tokenizer_gguf() -> Vec<u8> {
+    let specials = [
+        "<unk>",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+    let mut tokens: Vec<String> = specials.iter().map(|s| s.to_string()).collect();
+    tokens.push("\u{2581}".to_string());
+    tokens.push("\n".to_string());
+    for c in 32u8..=126u8 {
+        tokens.push((c as char).to_string());
+    }
+    let types: Vec<u32> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, _)| if i < specials.len() { 3u32 } else { 1u32 })
+        .collect();
+
+    let mut w = W::new();
+    w.u32(0x4655_4747);
+    w.u32(3);
+    w.u64(0); // tensors
+    w.u64(7); // kv count
+    w.kv_str("general.architecture", "qwen3");
+    w.kv_str("tokenizer.ggml.model", "llama");
+    let refs: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
+    w.kv_str_array("tokenizer.ggml.tokens", &refs);
+    w.key("tokenizer.ggml.token_type", 9);
+    w.u32(4); // int32 elements
+    w.u64(types.len() as u64);
+    for t in &types {
+        w.u32(*t);
+    }
+    w.kv_bool("tokenizer.ggml.add_space_prefix", false);
+    w.kv_u32("tokenizer.ggml.bos_token_id", 1);
+    w.kv_u32("tokenizer.ggml.eos_token_id", 3);
+    let data_start = (w.buf.len() + 31) / 32 * 32;
+    w.buf.resize(data_start, 0);
+    w.buf
+}

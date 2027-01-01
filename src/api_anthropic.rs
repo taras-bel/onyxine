@@ -303,7 +303,10 @@ pub fn translate_request(body: &Value) -> Result<Value, AnthropicInvalid> {
 pub struct NormalizedResponse {
     pub content: String,
     pub reasoning: Option<String>,
-    pub calls: Vec<(String, String, String)>, // (id, name, arguments-json)
+    /// (name, arguments-json) pairs in emission order. Wire ids are
+    /// minted per response by the serializer — the internal parsed-call type
+    /// deliberately carries no id, so there is nothing to reuse.
+    pub calls: Vec<(String, String)>,
     pub finish: String,
     pub input_tokens: usize,
     pub output_tokens: usize,
@@ -344,11 +347,11 @@ pub fn shape_message_response(resp: &NormalizedResponse, model: &str) -> Value {
     if !resp.content.is_empty() {
         content.push(json!({"type": "text", "text": resp.content}));
     }
-    for (id, name, args) in &resp.calls {
+    for (name, args) in &resp.calls {
         let input: Value = serde_json::from_str(args).unwrap_or(json!({}));
         content.push(json!({
             "type": "tool_use",
-            "id": id,
+            "id": api_anthropic_ids::toolu_id(),
             "name": name,
             "input": input,
         }));
@@ -522,7 +525,7 @@ mod tests {
         let resp = NormalizedResponse {
             content: "answer".into(),
             reasoning: Some("deep thought".into()),
-            calls: vec![("toolu_x".into(), "get_weather".into(), "{\"city\":\"Paris\"}".into())],
+            calls: vec![("get_weather".into(), "{\"city\":\"Paris\"}".into())],
             finish: "tool_calls".into(),
             input_tokens: 10,
             output_tokens: 20,
@@ -534,6 +537,7 @@ mod tests {
         assert!(content[0].get("signature").is_some(), "signature field mandatory for SDK validation");
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[2]["type"], "tool_use");
+        assert!(content[2]["id"].as_str().unwrap().starts_with("toolu_"));
         assert_eq!(content[2]["input"]["city"], "Paris");
         assert_eq!(out["stop_reason"], "tool_use");
         assert_eq!(out["usage"]["input_tokens"], 10);

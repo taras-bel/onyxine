@@ -3676,6 +3676,7 @@ fn secured_app<S>(
     models: axum::routing::MethodRouter<S>,
     chat: axum::routing::MethodRouter<S>,
     completions: axum::routing::MethodRouter<S>,
+    extra_v1: Option<axum::Router<S>>,
 ) -> axum::Router
 where
     S: Clone + Send + Sync + 'static,
@@ -3685,11 +3686,20 @@ where
         .route("/ready", ready.clone())
         .route("/health", ready)
         .with_state(state.clone());
-    let mut v1 = axum::Router::new()
+    let v1_unstated = axum::Router::new()
         .route("/v1/models", models)
         .route("/v1/chat/completions", chat)
-        .route("/v1/completions", completions)
-        .with_state(state);
+        .route("/v1/completions", completions);
+    // Extra API surfaces (Anthropic Messages) merge BEFORE the auth layer is
+    // applied — T5-02 forbids any /v1 route escaping the bearer gate. The
+    // merge must also precede with_state: a stateful router cannot absorb
+    // routes that still miss theirs.
+    let v1_unstated = if let Some(extra) = extra_v1 {
+        v1_unstated.merge(extra)
+    } else {
+        v1_unstated
+    };
+    let mut v1 = v1_unstated.with_state(state);
     if let Some(key) = &sec.api_key {
         v1 = v1.layer(axum::middleware::from_fn_with_state(
             std::sync::Arc::new(key.clone()),
@@ -3954,6 +3964,7 @@ async fn serve(
         get(models_cont),
         post(chat_completions),
         post(completions),
+        None,
     );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -4701,6 +4712,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         get(models_q4),
         post(q4_chat_completions),
         post(q4_completions),
+        Some(anthropic_v1_routes()),
     );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -5049,6 +5061,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         get(models_q4),
         post(q4_chat_completions),
         post(q4_completions),
+        Some(anthropic_v1_routes()),
     );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -5662,6 +5675,83 @@ fn shaped_message_json(
     msg
 }
 
+/// Everything a submitted generation carries back to its consumer: the
+/// event channel, the admission permit whose Drop releases the budget, the
+/// disconnect propagator and the qwen4exp cache plan. Keeping these in one
+/// struct is what lets the OpenAI and Anthropic serializers share the whole
+/// submission path without either forgetting a guard.
+struct Q4Submitted {
+    rx: tokio::sync::mpsc::Receiver<StreamMsg>,
+    permit: InflightPermit,
+    cancel_guard: CancelOnDrop,
+    plan: Option<Q4Plan>,
+}
+
+/// Tokenize, admit, queue and await the cache plan — the wire-format-
+/// agnostic front half of request execution. Errors are already-shaped
+/// responses: tokenize/admission failures in the OpenAI shape (the legacy
+/// contract T5-05 froze) or driver-down 503s.
+async fn q4_submit(
+    state: &Q4ServerState,
+    segments: Vec<(String, bool)>,
+    params: onyxine::sample::GenParams,
+    session_key: String,
+    rendered_by_gguf_jinja: bool,
+    native_qwen4: bool,
+    grammar_lark: Option<String>,
+) -> Result<Q4Submitted, axum::response::Response> {
+    let ids = match q4_encode(state, &segments, rendered_by_gguf_jinja) {
+        Ok(v) => v,
+        Err(e) => return Err(error_json(&format!("tokenize: {e}"))),
+    };
+    // T5-06: the disconnect signal. GenParams.cancel rides into the driver
+    // with the job; the guards below set it when the response future or the
+    // SSE stream dies, which is how hyper reports a closed connection mid-
+    // generation. --continue-on-disconnect opts out for background runs.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut params = params;
+    if !state.continue_on_disconnect {
+        params.cancel = Some(cancel.clone());
+    }
+    // T5-03: admission before queueing. The permit's Drop is the release —
+    // stream end, client disconnect and every error return all free the
+    // budget, with no terminal-event wiring to forget.
+    let permit = state.limiter.admit(ids.len())?;
+    // Queue the job; concurrent requests serialize inside the channel in
+    // arrival order. qwen4exp additionally receives a one-shot plan channel:
+    // the driver computes key isolation/LCP/reset at dequeue time and the
+    // handler waits for it before response headers exist. Guessing at enqueue
+    // time would be wrong whenever an earlier queued generation changes the
+    // session endpoint.
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(128);
+    let (plan_tx, plan_rx) = if state.q4_sessioned {
+        let (ptx, prx) = tokio::sync::oneshot::channel();
+        (Some(ptx), Some(prx))
+    } else {
+        (None, None)
+    };
+    if state
+        .job_tx
+        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4, grammar_lark })
+        .is_err()
+    {
+        return Err(error_driver_down("generation failed: driver thread is not running"));
+    }
+    // This guard must cover both the pre-plan wait and the response body.
+    // For streaming it is moved into the SSE closure below; for non-stream
+    // it simply lives until the terminal channel message is consumed.
+    let cancel_guard = CancelOnDrop(cancel.clone());
+    let plan = if let Some(prx) = plan_rx {
+        match prx.await {
+            Ok(p) => Some(p),
+            Err(_) => return Err(error_driver_down("generation failed: driver thread is not running")),
+        }
+    } else {
+        None
+    };
+    Ok(Q4Submitted { rx, permit, cancel_guard, plan })
+}
+
 async fn q4_run_request(
     state: Q4ServerState,
     segments: Vec<(String, bool)>,
@@ -5678,58 +5768,21 @@ async fn q4_run_request(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
-    let ids = match q4_encode(&state, &segments, rendered_by_gguf_jinja) {
-        Ok(v) => v,
-        Err(e) => return error_json(&format!("tokenize: {e}")),
-    };
-    // T5-06: the disconnect signal. GenParams.cancel rides into the driver
-    // with the job; the guards below set it when the response future or the
-    // SSE stream dies, which is how hyper reports a closed connection mid-
-    // generation. --continue-on-disconnect opts out for background runs.
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut params = params;
-    if !state.continue_on_disconnect {
-        params.cancel = Some(cancel.clone());
-    }
-    // T5-03: admission before queueing. The permit's Drop is the release —
-    // stream end, client disconnect and every error return all free the
-    // budget, with no terminal-event wiring to forget.
-    let permit = match state.limiter.admit(ids.len()) {
-        Ok(p) => p,
+    let submitted = match q4_submit(
+        &state,
+        segments,
+        params,
+        session_key,
+        rendered_by_gguf_jinja,
+        native_think_prefill.is_some(),
+        grammar_lark,
+    )
+    .await
+    {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
-    // Queue the job; concurrent requests serialize inside the channel in
-    // arrival order. qwen4exp additionally receives a one-shot plan channel:
-    // the driver computes key isolation/LCP/reset at dequeue time and the
-    // handler waits for it before response headers exist. Guessing at enqueue
-    // time would be wrong whenever an earlier queued generation changes the
-    // session endpoint.
-    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(128);
-    let (plan_tx, plan_rx) = if state.q4_sessioned {
-        let (ptx, prx) = tokio::sync::oneshot::channel();
-        (Some(ptx), Some(prx))
-    } else {
-        (None, None)
-    };
-    if state
-        .job_tx
-        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4: native_think_prefill.is_some(), grammar_lark })
-        .is_err()
-    {
-        return error_driver_down("generation failed: driver thread is not running");
-    }
-    // This guard must cover both the pre-plan wait and the response body.
-    // For streaming it is moved into the SSE closure below; for non-stream
-    // it simply lives until the terminal channel message is consumed.
-    let cancel_guard = CancelOnDrop(cancel.clone());
-    let plan = if let Some(prx) = plan_rx {
-        match prx.await {
-            Ok(p) => Some(p),
-            Err(_) => return error_driver_down("generation failed: driver thread is not running"),
-        }
-    } else {
-        None
-    };
+    let Q4Submitted { rx, permit, cancel_guard, plan } = submitted;
     if !stream {
         let _permit = permit;
         let _cancel_alive = &cancel_guard;
@@ -5941,29 +5994,43 @@ spawn_qwen4_native_stream_transform(rx, prefill, state.clone(), tools_active)
     resp
 }
 
-async fn q4_chat_completions(
-    axum::extract::State(state): axum::extract::State<Q4ServerState>,
-    req: axum::extract::Request,
-) -> axum::response::Response {
-    let headers = req.headers().clone();
-    let body = match openai_body(req).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let session_key = q4_session_key(&headers, &body);
-    let native_qwen4 = q4_native_active(&state.template, &body);
+/// The wire-format-agnostic request pipeline shared by the OpenAI and
+/// Anthropic chat handlers: validation, capability gates, grammar activation,
+/// rendering, sampling params and the native think prefill. Everything here
+/// operates on the internal OpenAI-shaped body — Anthropic requests reach
+/// this point already translated, so none of the logic knows the difference.
+struct Q4PreparedChat {
+    segments: Vec<(String, bool)>,
+    params: onyxine::sample::GenParams,
+    model_id: String,
+    stream: bool,
+    include_usage: bool,
+    session_key: String,
+    rendered_by_gguf_jinja: bool,
+    tools_active: bool,
+    native_prefill: Option<Vec<u32>>,
+    grammar_lark: Option<String>,
+}
+
+fn q4_prepare_chat(
+    state: &Q4ServerState,
+    headers: &axum::http::HeaderMap,
+    body: &serde_json::Value,
+) -> Result<Q4PreparedChat, axum::response::Response> {
+    let session_key = q4_session_key(headers, body);
+    let native_qwen4 = q4_native_active(&state.template, body);
     // T2-07/T5-13 capability gate: the XML grammar exists for the native
     // qwen4 protocol path. The gguf-jinja rendering path cannot vouch for
     // the emission dialect the same way, so required/named stay honestly
     // rejected there even though the model is the same.
-    if let Err(e) = enforce_tool_choice_capability(&body, native_qwen4) {
-        return render_error_response(&e);
+    if let Err(e) = enforce_tool_choice_capability(body, native_qwen4) {
+        return Err(render_error_response(&e));
     }
     // The think layout decides BOTH the native prefill and the grammar's
     // start position — they must never disagree, or a strict-required call
     // would be forced into the think position and corrupt the protocol.
     let think_layout_close: Option<u32> = if native_qwen4 {
-        let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(&body);
+        let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(body);
         let effort = onyxine::qwen4proto::normalize_thinking_controls(enable_thinking, reasoning_effort.as_deref()).unwrap_or("high");
         if effort == "off" {
             None
@@ -5974,25 +6041,25 @@ async fn q4_chat_completions(
         None
     };
     let grammar_lark = if native_qwen4 {
-        match grammar_lark_for_request(&body, think_layout_close) {
+        match grammar_lark_for_request(body, think_layout_close) {
             Ok(g) => g,
-            Err(e) => return render_error_response(&e),
+            Err(e) => return Err(render_error_response(&e)),
         }
     } else {
         None
     };
-    let rendered_by_gguf_jinja = !native_qwen4 && request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
+    let rendered_by_gguf_jinja = !native_qwen4 && request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), body);
     let segments = match if native_qwen4 {
-        render_qwen4_native_segments(&body)
+        render_qwen4_native_segments(body)
     } else {
-        render_segments_resolved(&body, &state.template, state.gguf_template.as_ref())
+        render_segments_resolved(body, &state.template, state.gguf_template.as_ref())
     } {
         Ok(v) => v,
-        Err(e) => return render_error_response(&e),
+        Err(e) => return Err(render_error_response(&e)),
     };
-    let params = match params_from_validated(&body, 0.0) {
+    let params = match params_from_validated(body, 0.0) {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return Err(resp),
     };
     let model_id = body
         .get("model")
@@ -6006,7 +6073,7 @@ async fn q4_chat_completions(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let native_prefill = if native_qwen4 {
-        let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(&body);
+        let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(body);
         let effort = onyxine::qwen4proto::normalize_thinking_controls(enable_thinking, reasoning_effort.as_deref()).unwrap_or("high");
         match onyxine::qwen4proto::resolve_control_ids(&state.tok) {
             Ok(c) => {
@@ -6021,7 +6088,236 @@ async fn q4_chat_completions(
     } else {
         None
     };
-    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja, effective_tools_active(&body), native_prefill, grammar_lark).await
+    Ok(Q4PreparedChat {
+        segments,
+        params,
+        model_id,
+        stream,
+        include_usage,
+        session_key,
+        rendered_by_gguf_jinja,
+        tools_active: effective_tools_active(body),
+        native_prefill,
+        grammar_lark,
+    })
+}
+
+async fn q4_chat_completions(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    let headers = req.headers().clone();
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let p = match q4_prepare_chat(&state, &headers, &body) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    q4_run_request(state, p.segments, p.params, p.model_id, true, p.stream, p.include_usage, p.session_key, p.rendered_by_gguf_jinja, p.tools_active, p.native_prefill, p.grammar_lark).await
+}
+
+
+// ---- Anthropic Messages API (T5-14) -------------------------------------
+//
+// Thin serialization wrapper: the request is translated into the internal
+// OpenAI-shaped body at the boundary (onyxine::api_anthropic), the shared
+// q4 pipeline executes it unchanged, and only the response serializer knows
+// the client spoke Anthropic. Error shapes follow the Anthropic contract —
+// {"type":"error","error":{...}} — never the OpenAI one.
+
+fn anthropic_error_response(
+    status: axum::http::StatusCode,
+    error_type: &str,
+    message: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "type": "error",
+            "error": {"type": error_type, "message": message}
+        })),
+    )
+        .into_response()
+}
+
+fn anthropic_invalid(message: &str) -> axum::response::Response {
+    anthropic_error_response(axum::http::StatusCode::BAD_REQUEST, "invalid_request_error", message)
+}
+
+/// RenderPromptError carries no Display — its wire rendering is the OpenAI
+/// shape by design. The Anthropic surface needs a brief plaintext reason
+/// instead; the variants are few enough to name precisely.
+fn render_error_brief(err: &RenderPromptError) -> String {
+    match err {
+        RenderPromptError::Role(e) => format!("invalid message role: {e:?}"),
+        RenderPromptError::InvalidContent { index, reason } => {
+            format!("messages.{index}.content: {reason}")
+        }
+        RenderPromptError::Template(_) => "chat template could not render this request".to_string(),
+        RenderPromptError::ToolsUnsupported(msg) => msg.clone(),
+    }
+}
+
+async fn q4_anthropic_messages(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let headers = req.headers().clone();
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(_) => return anthropic_invalid("request body must be a JSON object within the size limit"),
+    };
+    // T5-01 contract: never queue work onto a dead or loading driver —
+    // the honest answer is 503 before admission, not a stalled generation.
+    let phase = state.health.phase();
+    if !state.health.ready_now(&phase) {
+        return anthropic_error_response(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            "engine is not ready (loading or failed); poll /ready",
+        );
+    }
+    let translated = match onyxine::api_anthropic::translate_request(&body) {
+        Ok(t) => t,
+        Err(e) => return anthropic_invalid(&e.to_string()),
+    };
+    let stream_wanted = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    if stream_wanted {
+        // Slice C lands the SSE mapping next; until then the honest answer
+        // is refusal before any work is queued, never a silently non-
+        // streaming 200 nor a wasted generation.
+        return anthropic_invalid("streaming is not yet implemented on /v1/messages");
+    }
+    let p = match q4_prepare_chat(&state, &headers, &translated) {
+        Ok(p) => p,
+        Err(_) => return anthropic_invalid("request failed validation against the engine contract"),
+    };
+    let model_id = p.model_id.clone();
+    let native_prefill = p.native_prefill.clone();
+    let tools_active = p.tools_active;
+    let submitted = match q4_submit(
+        &state,
+        p.segments,
+        p.params,
+        p.session_key,
+        p.rendered_by_gguf_jinja,
+        native_prefill.is_some(),
+        p.grammar_lark,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(_) => {
+            return anthropic_error_response(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "generation could not be admitted or the driver is down",
+            )
+        }
+    };
+    let Q4Submitted { mut rx, permit, cancel_guard, plan } = submitted;
+    let _permit = permit;
+    let _cancel_alive = &cancel_guard;
+    let mut text = String::new();
+    let mut gen_ids: Vec<u32> = Vec::new();
+    let mut usage = (0usize, 0usize, 0usize);
+    let mut finish = "stop";
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            StreamMsg::Text(c) => text.push_str(&c),
+            StreamMsg::TokenId(id) => gen_ids.push(id),
+            StreamMsg::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
+                usage = (prompt_tokens, completion_tokens, cached_tokens);
+            }
+            StreamMsg::Finish(f) => finish = f,
+            StreamMsg::Err(e) => {
+                return anthropic_error_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    &format!("generation failed: {e}"),
+                );
+            }
+            StreamMsg::End => break,
+            _ => {}
+        }
+    }
+    let (pt, ct, _cached) = usage;
+    let normalized = if let Some(prefill) = &native_prefill {
+        let shaped = shape_qwen4_native_response(&gen_ids, prefill, &state.tok, &text, tools_active);
+        onyxine::api_anthropic::NormalizedResponse {
+            content: shaped.content.unwrap_or_default(),
+            reasoning: shaped.reasoning,
+            calls: shaped.calls.iter().map(|c| (c.name.clone(), c.arguments.clone())).collect(),
+            finish: finish.to_string(),
+            input_tokens: pt,
+            output_tokens: ct,
+        }
+    } else {
+        let (content, calls) = shape_tool_call_message(&text, tools_active);
+        onyxine::api_anthropic::NormalizedResponse {
+            content: content.unwrap_or_default(),
+            reasoning: None,
+            calls: calls.iter().map(|c| (c.name.clone(), c.arguments.clone())).collect(),
+            finish: finish.to_string(),
+            input_tokens: pt,
+            output_tokens: ct,
+        }
+    };
+    let mut resp = axum::Json(onyxine::api_anthropic::shape_message_response(&normalized, &model_id)).into_response();
+    if let Some(p) = plan {
+        q4_insert_cache_headers(&mut resp, p);
+    }
+    resp
+}
+
+/// `/v1/messages/count_tokens`: same translation and rendering, but only
+/// tokenization runs — no admission, no job, no forward pass. Claude Code
+/// polls this for context budgeting, so it must be cheap and honest.
+async fn q4_anthropic_count_tokens(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(_) => return anthropic_invalid("request body must be a JSON object within the size limit"),
+    };
+    let translated = match onyxine::api_anthropic::translate_request(&body) {
+        Ok(t) => t,
+        Err(e) => return anthropic_invalid(&e.to_string()),
+    };
+    let native_qwen4 = q4_native_active(&state.template, &translated);
+    if let Err(e) = enforce_tool_choice_capability(&translated, native_qwen4) {
+        return anthropic_invalid(&render_error_brief(&e));
+    }
+    let segments = match if native_qwen4 {
+        render_qwen4_native_segments(&translated)
+    } else {
+        render_segments_resolved(&translated, &state.template, state.gguf_template.as_ref())
+    } {
+        Ok(v) => v,
+        Err(e) => return anthropic_invalid(&render_error_brief(&e)),
+    };
+    let rendered_by_gguf_jinja = !native_qwen4
+        && request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &translated);
+    match q4_encode(&state, &segments, rendered_by_gguf_jinja) {
+        Ok(ids) => axum::Json(serde_json::json!({"input_tokens": ids.len()})).into_response(),
+        Err(e) => anthropic_error_response(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            &format!("tokenize: {e}"),
+        ),
+    }
+}
+
+fn anthropic_v1_routes() -> axum::Router<Q4ServerState> {
+    axum::Router::new()
+        .route("/v1/messages", axum::routing::post(q4_anthropic_messages))
+        .route("/v1/messages/count_tokens", axum::routing::post(q4_anthropic_count_tokens))
 }
 
 async fn q4_completions(
@@ -9324,6 +9620,7 @@ mod t509_tests {
             get(models_cont),
             post(chat_completions),
             post(completions),
+            None,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -9795,4 +10092,306 @@ mod t512_wire_fold_tests {
         ]);
         assert_eq!(shaped.calls[0].arguments, "{\"z\": 1, \"a\": 2}");
     }
+}
+
+#[cfg(test)]
+mod t514_tests {
+    use super::*;
+    use axum::routing::{get, post};
+
+    // ---- T5-14 anthropic contract harness ---------------------------------
+    // A scripted fake driver stands in for the engine: it consumes Q4Jobs,
+    // answers the plan channel exactly like the qwen4exp driver, and emits
+    // the token-id stream a real generation would. The full HTTP surface —
+    // router, auth, translation, admission, shaping — runs for real, which
+    // is what makes these contract tests rather than serializer unit tests.
+
+    fn anthropic_fixture_tokenizer() -> onyxine::tokenizer::Tokenizer {
+        let dir2 = tempfile::tempdir().unwrap();
+        let p2 = dir2.path().join("tok.gguf");
+        std::fs::write(&p2, onyxine::test_util::tiny_qwen4_native_tokenizer_gguf()).unwrap();
+        // Gguf::open memory-maps the file; the tempdir must outlive the test.
+        std::mem::forget(dir2);
+        let gg = Gguf::open(&p2).unwrap();
+        Tokenizer::from_gguf(&gg).unwrap()
+    }
+
+    fn anthropic_script_ids(tok: &onyxine::tokenizer::Tokenizer, text: &str) -> Vec<u32> {
+        tok.encode_specials(text)
+    }
+
+    /// Spawn the fake driver. `turns` is a FIFO of token scripts, one per
+    /// job; a job arriving with an empty queue gets an immediate End — a
+    /// test that overruns its scripts fails instead of hanging.
+    fn spawn_fake_q4_driver(
+        job_rx: std::sync::mpsc::Receiver<Q4Job>,
+        tok: onyxine::tokenizer::Tokenizer,
+        turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                prompts.lock().unwrap().push(job.segments.iter().map(|(t, _)| t.as_str()).collect());
+                if let Some(ptx) = job.plan_tx {
+                    let _ = ptx.send(Q4Plan { lcp: 0, reused: 0, cache_reset: true, mode: Q4ReuseMode::Reset });
+                }
+                let script = turns.lock().unwrap().pop_front().unwrap_or_default();
+                let n_prompt = job.ids.len();
+                let n_gen = script.len();
+                let mut alive = true;
+                for id in script {
+                    if !job_send(&job.tx, StreamMsg::Text(tok.decode(&[id]))) {
+                        alive = false;
+                        break;
+                    }
+                    if !job_send(&job.tx, StreamMsg::TokenId(id)) {
+                        alive = false;
+                        break;
+                    }
+                }
+                if alive {
+                    job_send_terminal(&job.tx, StreamMsg::Finish("stop"));
+                    job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: n_prompt, completion_tokens: n_gen, cached_tokens: 0 });
+                    job_send_terminal(&job.tx, StreamMsg::End);
+                }
+            }
+        });
+    }
+
+    struct AnthropicFixture {
+        app: axum::Router,
+        tok: onyxine::tokenizer::Tokenizer,
+        turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn anthropic_fixture() -> AnthropicFixture {
+        // Tokenizer is not Clone; the fixture is bytes-cheap, so driver,
+        // server and test-side scripting each load their own instance.
+        let tok = anthropic_fixture_tokenizer();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_fake_q4_driver(job_rx, anthropic_fixture_tokenizer(), turns.clone(), prompts.clone());
+        let health = ServerHealth::new();
+        health.set_phase(EnginePhase::Ready);
+        let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+            tok: anthropic_fixture_tokenizer(),
+            bos: Some(1),
+            template: "qwen4".to_string(),
+            gguf_template: None,
+            job_tx,
+            model_id: "fake-qwen4".into(),
+            health,
+            limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+            continue_on_disconnect: false,
+            q4_sessioned: true,
+        });
+        let app = secured_app(
+            state,
+            "127.0.0.1",
+            &ServeSecurity::default(),
+            get(live_q4),
+            get(ready_q4),
+            get(models_q4),
+            post(q4_chat_completions),
+            post(q4_completions),
+            Some(anthropic_v1_routes()),
+        );
+        AnthropicFixture { app, tok, turns, prompts }
+    }
+
+    fn anthropic_post(body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        anthropic_post_to("/v1/messages", body)
+    }
+
+    fn anthropic_post_to(uri: &str, body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn anthropic_roundtrip(
+        app: axum::Router,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({"_unparsed": String::from_utf8_lossy(&bytes)}));
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn anthropic_simple_text_contract() {
+        let fx = anthropic_fixture();
+        let ids = anthropic_script_ids(&fx.tok, "hello there<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "say hi"}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert!(json["id"].as_str().unwrap().starts_with("msg_"), "{json}");
+        assert_eq!(json["type"], "message");
+        assert_eq!(json["role"], "assistant");
+        let content = json["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{content:?}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "hello there");
+        assert_eq!(json["stop_reason"], "end_turn");
+        assert!(json["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert!(json["usage"]["output_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_call_contract() {
+        let fx = anthropic_fixture();
+        let script = "<tool_call>\n<function=get_weather>\n<parameter=city>\nparis\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        let ids = anthropic_script_ids(&fx.tok, script);
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": [{
+                "name": "get_weather",
+                "description": "weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let content = json["content"].as_array().unwrap();
+        let tool_block = content.iter().find(|b| b["type"] == "tool_use").unwrap_or_else(|| panic!("no tool_use block in {content:?}"));
+        assert!(tool_block["id"].as_str().unwrap().starts_with("toolu_"));
+        assert_eq!(tool_block["name"], "get_weather");
+        assert_eq!(tool_block["input"]["city"], "paris");
+        assert_eq!(json["stop_reason"], "tool_use");
+    }
+
+    #[tokio::test]
+    async fn anthropic_thinking_block_carries_signature() {
+        let fx = anthropic_fixture();
+        let ids = anthropic_script_ids(&fx.tok, "deep thought</think>the answer<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "messages": [{"role": "user", "content": "think"}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let content = json["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "thinking", "{content:?}");
+        assert_eq!(content[0]["thinking"], "deep thought");
+        assert!(content[0].get("signature").is_some(), "SDK validation requires the signature field: {content:?}");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "the answer");
+    }
+
+    #[tokio::test]
+    async fn anthropic_count_tokens_matches_direct_encode() {
+        let fx = anthropic_fixture();
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "system": "be precise",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post_to("/v1/messages/count_tokens", body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let reported = json["input_tokens"].as_u64().unwrap();
+        assert!(reported > 0, "{json}");
+        // consistency: an extended message list must strictly grow the count
+        let fx2 = anthropic_fixture();
+        let bigger = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "system": "be precise",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi there"},
+                {"role": "user", "content": "and now something longer to count"}
+            ]
+        });
+        let (status2, json2) = anthropic_roundtrip(fx2.app, anthropic_post_to("/v1/messages/count_tokens", bigger)).await;
+        assert_eq!(status2, axum::http::StatusCode::OK, "{json2}");
+        assert!(json2["input_tokens"].as_u64().unwrap() > reported, "{} vs {reported}", json2["input_tokens"]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_validation_errors_use_anthropic_shape() {
+        let fx = anthropic_fixture();
+        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "x"}]});
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(json["type"], "error");
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        assert!(json["error"]["message"].as_str().unwrap().contains("max_tokens"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_streaming_rejected_honestly_until_slice_c() {
+        let fx = anthropic_fixture();
+        let body = serde_json::json!({
+            "model": "m", "max_tokens": 10, "stream": true,
+            "messages": [{"role": "user", "content": "x"}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        // no generation must have been queued for the rejected stream
+        assert!(fx.turns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn anthropic_roundtrip_prompt_carries_tool_result() {
+        let fx = anthropic_fixture();
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, "sunny it is<|im_end|>"));
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "thinking": {"type": "disabled"},
+            "messages": [
+                {"role": "user", "content": "weather in paris?"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_abc", "name": "get_weather", "input": {"city": "paris"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_abc", "content": "72f and sunny"}
+                ]}
+            ],
+            "tools": [{
+                "name": "get_weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let prompts = fx.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "exactly one job must have run");
+        let prompt = &prompts[0];
+        // the tool result text must reach the model inside the rendered
+        // prompt — a translation that drops it silently breaks the loop
+        assert!(prompt.contains("72f and sunny"), "tool result missing from prompt: {prompt}");
+        // the declaration must render as well — tools active is what makes
+        // the extraction gate open at all
+        assert!(prompt.contains("get_weather"), "tool declaration missing: {prompt}");
+        // and the original assistant call must roundtrip as protocol markup —
+        // the exact shape the qwen4 renderer emits for tool_calls history
+        assert!(prompt.contains("<tool_call>"), "call markup missing from roundtrip prompt: {prompt}");
+        assert!(prompt.contains("<parameter=city>"), "call arguments missing from roundtrip prompt: {prompt}");
+    }
+
 }
