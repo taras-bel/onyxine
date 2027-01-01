@@ -6386,6 +6386,14 @@ async fn q4_anthropic_count_tokens(
         Ok(b) => b,
         Err(_) => return anthropic_invalid("request body must be a JSON object within the size limit"),
     };
+    // count_tokens never generates, so the messages-contract requirement of
+    // max_tokens does not apply to it — Anthropic clients legitimately omit
+    // it here. Injection is semantically neutral: the value only parameterizes
+    // generation, and nothing in this path generates.
+    let mut body = body;
+    if body.get("max_tokens").is_none() {
+        body["max_tokens"] = serde_json::json!(1);
+    }
     let translated = match onyxine::api_anthropic::translate_request(&body) {
         Ok(t) => t,
         Err(e) => return anthropic_invalid(&e.to_string()),
@@ -10790,6 +10798,24 @@ mod t514_tests {
         assert_eq!(status, axum::http::StatusCode::OK, "{json}");
         let prompts = fx.prompts.lock().unwrap();
         assert!(prompts[0].contains("\"f\"") || prompts[0].contains("function=f") || prompts[0].contains(">f<"), "tool declaration renders: {}", prompts[0]);
+    }
+
+
+    #[tokio::test]
+    async fn anthropic_count_tokens_needs_no_max_tokens() {
+        // the count endpoint must accept exactly what Claude Code sends:
+        // messages+system+tools WITHOUT max_tokens — no generation happens
+        // there, so the messages-contract requirement cannot apply.
+        let fx = anthropic_fixture();
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "system": "be precise",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {}}}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post_to("/v1/messages/count_tokens", body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert!(json["input_tokens"].as_u64().unwrap() > 0);
     }
 
 }
