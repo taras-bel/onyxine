@@ -429,3 +429,276 @@ fn mask_loop_constrains_generation() {
         println!("junk rejection: prose blocked, structural continuations open");
     }
 }
+
+/// T5-13 slice: behavioral validation of the Qwen4 native XML dialect
+/// grammar — structural tool/parameter correlation, suffix-terminated free
+/// strings, typed values, and the same termination invariants as the JSON
+/// dialect.
+#[test]
+fn xml_dialect_mask_loop() {
+    let Some(path) = model_path() else {
+        eprintln!("qwen4 GGUF absent - skipping xml dialect validation");
+        return;
+    };
+    let model = Model::open(&path).expect("qwen4 model opens");
+    let env = GrammarEnv::new(&model.tok).expect("grammar env builds");
+
+    let weather_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "city": {"type": "string"},
+            "units": {"type": "string", "enum": ["c", "f"]},
+            "days": {"type": "integer"}
+        },
+        "required": ["city"]
+    });
+    let calc_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "expr": {"type": "string"}
+        },
+        "required": ["expr"]
+    });
+    let tools = [
+        onyxine::grammar::ToolSpec { name: "get_weather", parameters: &weather_schema },
+        onyxine::grammar::ToolSpec { name: "calc", parameters: &calc_schema },
+    ];
+
+    const TC_OPEN: u32 = 248058;
+    const TC_CLOSE: u32 = 248059;
+    const IM_END: u32 = 248046;
+
+    struct Probe {
+        session: onyxine::grammar::GrammarSession,
+        logits: Vec<f32>,
+    }
+    impl Probe {
+        fn new(env: &GrammarEnv, lark: &str) -> Self {
+            let c = env.compile_lark(lark).expect("grammar compiles");
+            Probe {
+                session: onyxine::grammar::GrammarSession::new(c),
+                logits: vec![0.0f32; env.trie().vocab_size()],
+            }
+        }
+        fn mask(&mut self) -> onyxine::grammar::GrammarStep {
+            for v in self.logits.iter_mut() {
+                *v = 0.0;
+            }
+            self.session
+                .constrain_logits(&mut self.logits)
+                .expect("mask computes")
+        }
+        fn allowed(&self, id: u32) -> bool {
+            self.logits[id as usize] != f32::NEG_INFINITY
+        }
+        fn num_allowed(&self) -> usize {
+            self.logits
+                .iter()
+                .filter(|&&v| v != f32::NEG_INFINITY)
+                .count()
+        }
+        fn commit(&mut self, id: u32) {
+            self.session.commit(id).expect("commit succeeds");
+        }
+        fn feed(&mut self, id: u32, what: &str) {
+            let step = self.mask();
+            assert_ne!(
+                step,
+                onyxine::grammar::GrammarStep::Stop,
+                "grammar stopped before {what}"
+            );
+            assert!(self.allowed(id), "{what}: token {id} must be mask-legal");
+            self.commit(id);
+        }
+        // Feed a text fragment as the real tokenizer would emit it.
+        fn feed_text(&mut self, tok: &onyxine::tokenizer::Tokenizer, text: &str, what: &str) {
+            for id in tok.encode(text) {
+                self.feed(id, what);
+            }
+        }
+    }
+
+    let lark = onyxine::grammar::build_xml_dialect_lark(
+        &tools,
+        onyxine::grammar::GrammarMode::Auto,
+        TC_OPEN,
+        TC_CLOSE,
+    )
+    .expect("xml grammar builds");
+    println!("--- generated xml lark ---\n{lark}");
+    env.compile_lark(&lark).expect("xml grammar compiles");
+
+    // --- happy path: text prefix, one weather call with string+enum+int
+    // parameters, trailing text, im_end ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.feed_text(&model.tok, "Let me check. ", "free prefix");
+        p.feed(TC_OPEN, "tool_call open");
+        let body = "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=units>\nc\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n";
+        p.feed_text(&model.tok, body, "xml body");
+        p.feed(TC_CLOSE, "tool_call close");
+        p.feed_text(&model.tok, " Done.", "trailing text");
+        p.feed(IM_END, "im_end");
+        let step = p.mask();
+        assert_eq!(
+            step,
+            onyxine::grammar::GrammarStep::Stop,
+            "grammar must stop after im_end in accepting state"
+        );
+        println!("xml happy path: full call mask-legal, clean stop");
+
+        // roundtrip: the exact id sequence the grammar just licensed must
+        // parse through the official T5-12 control-id parser into exactly
+        // the weather call — no lost markup, no broken arguments.
+        let mut ids: Vec<u32> = Vec::new();
+        ids.extend(model.tok.encode("Let me check. "));
+        ids.push(TC_OPEN);
+        ids.extend(model.tok.encode(body));
+        ids.push(TC_CLOSE);
+        ids.extend(model.tok.encode(" Done."));
+        let parsed = onyxine::qwen4proto::parse_qwen4_response_tokens(&ids, &model.tok)
+            .expect("grammar-legal output must parse");
+        assert_eq!(parsed.tool_calls.len(), 1, "exactly one call: {parsed:?}");
+        let call = &parsed.tool_calls[0];
+        assert_eq!(call.name, "get_weather");
+        assert_eq!(call.arguments.get("city"), Some(&serde_json::json!("Paris")));
+        assert_eq!(call.arguments.get("units"), Some(&serde_json::json!("c")));
+        assert_eq!(call.arguments.get("days"), Some(&serde_json::json!(3)));
+        println!("xml roundtrip: official parser yields the exact weather call");
+    }
+
+    // --- structural correlation: inside get_weather chain, calc's parameter
+    // markup is impossible; the forced literal is `<parameter=city>` ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.feed(TC_OPEN, "open");
+        p.feed_text(&model.tok, "\n<function=get_weather>\n", "chain head");
+        p.mask();
+        // exact next bytes must spell `<parameter=city>`. The markup shares
+        // the `<parameter=` prefix across all keys, so single-token probes are
+        // meaningless at the prefix — the discriminating check is sequential:
+        // feeding the calc key's full markup must hit a rejected token before
+        // the sequence completes, while the city key must feed to completion.
+        let city_frag = model.tok.encode("<parameter=city>");
+        let expr_frag = model.tok.encode("<parameter=expr>");
+        let mut expr_blocked_at = None;
+        let mut q = Probe::new(&env, &lark);
+        q.feed(TC_OPEN, "open");
+        q.feed_text(&model.tok, "\n<function=get_weather>\n", "chain head");
+        for (i, &t) in expr_frag.iter().enumerate() {
+            q.mask();
+            if !q.allowed(t) {
+                expr_blocked_at = Some(i);
+                break;
+            }
+            q.commit(t);
+        }
+        assert!(
+            expr_blocked_at.is_some(),
+            "calc's expr markup must hit a rejected token in the weather chain"
+        );
+        // the correct key feeds to completion on a fresh probe.
+        for &t in &city_frag {
+            p.feed(t, "city markup token");
+        }
+        println!("xml correlation: expr markup rejected, city markup admitted");
+    }
+
+    // --- free string values: multiline content and suffix termination ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.feed(TC_OPEN, "open");
+        p.feed_text(
+            &model.tok,
+            "\n<function=get_weather>\n<parameter=city>\n",
+            "param head",
+        );
+        // free string content — multiline, unicode, anything except the
+        // delimiter — must flow unconstrained.
+        p.mask();
+        let n = p.num_allowed();
+        assert!(
+            n > 10_000,
+            "inside a free string value the mask must be wide, got {n}"
+        );
+        p.feed_text(&model.tok, "New\nDelhi —", "multiline city content");
+        // and the terminator must remain available.
+        p.feed_text(&model.tok, "\n</parameter>\n", "suffix terminator");
+        // after the terminator the chain continues: optional units/days or
+        // the function close — probe the close.
+        p.mask();
+        let close_frag = model.tok.encode("</function>");
+        assert!(
+            close_frag.iter().any(|&t| p.allowed(t)),
+            "function close must be offered after the last parameter"
+        );
+        println!("xml free string: multiline content flows, suffix terminates cleanly");
+    }
+
+    // --- typed integer: digits admitted, letters rejected in value ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.feed(TC_OPEN, "open");
+        // days is optional: city first (required), skip units, reach days.
+        p.feed_text(
+            &model.tok,
+            "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n",
+            "days head",
+        );
+        p.mask();
+        let digit_tok = model.tok.encode("3");
+        let letter_tok = model.tok.encode("x");
+        assert!(
+            digit_tok.iter().any(|&t| p.allowed(t)),
+            "integer value must admit digits"
+        );
+        for &t in &letter_tok {
+            assert!(
+                !p.allowed(t),
+                "integer value must reject letters"
+            );
+        }
+        println!("xml typed integer: digits admitted, letters rejected");
+    }
+
+    // --- skipping optional parameters entirely is legal ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.feed(TC_OPEN, "open");
+        p.feed_text(
+            &model.tok,
+            "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n",
+            "required-only call",
+        );
+        p.feed(TC_CLOSE, "close after required-only");
+        println!("xml optional skip: required-only call accepted");
+    }
+
+    // --- required key cannot be skipped: after the function head, closing
+    // the function immediately must be impossible (city missing) ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.feed(TC_OPEN, "open");
+        p.feed_text(&model.tok, "\n<function=get_weather>\n", "chain head");
+        p.mask();
+        let close_frag = model.tok.encode("</function>");
+        for &t in &close_frag {
+            assert!(
+                !p.allowed(t),
+                "function close must be impossible while required city is missing"
+            );
+        }
+        println!("xml required: close blocked before city");
+    }
+
+    // --- auto invariant: free-text wide mask at start, trigger available ---
+    {
+        let mut p = Probe::new(&env, &lark);
+        p.mask();
+        let n = p.num_allowed();
+        assert!(n > 10_000, "auto start mask must be wide, got {n}");
+        assert!(p.allowed(TC_OPEN), "trigger must be available in free text");
+        assert!(p.allowed(IM_END), "im_end must be legal at start in auto");
+        println!("xml auto invariant: wide start mask");
+    }
+}
