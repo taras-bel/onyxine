@@ -11145,6 +11145,7 @@ mod t517_tests {
             json["usage"]["total_tokens"].as_u64().unwrap(),
             json["usage"]["input_tokens"].as_u64().unwrap() + json["usage"]["output_tokens"].as_u64().unwrap()
         );
+        maybe_dump_json("nonstream_text", &json);
     }
 
     #[tokio::test]
@@ -11322,6 +11323,13 @@ mod t517_tests {
         if let Ok(dir) = std::env::var("ONYXINE_DUMP_SSE_DIR") {
             let path = std::path::Path::new(&dir).join(format!("{name}.sse"));
             std::fs::write(&path, raw).unwrap();
+        }
+    }
+
+    fn maybe_dump_json(name: &str, json: &serde_json::Value) {
+        if let Ok(dir) = std::env::var("ONYXINE_DUMP_SSE_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(json).unwrap()).unwrap();
         }
     }
 

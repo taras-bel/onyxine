@@ -99,6 +99,56 @@ real Qwen4-35B model. Facts a client author should know:
   the OpenAI surface — a `required` call is a hard guarantee, not a prompt
   suggestion, on the qwen4-native backend.
 
+## OpenAI Responses API
+
+The server also speaks the OpenAI Responses wire protocol natively — point
+Codex CLI (`wire_api = "responses"`) or the official `openai` Python SDK's
+`client.responses` at the server:
+
+```
+POST /v1/responses           non-stream and SSE streaming (stream: true)
+```
+
+Validated against the official `openai` Python SDK: every SSE frame of the
+golden streams passes the client's own pydantic models (per-event and the
+`ResponseStreamEvent` union), and the real SDK client consumes the server's
+bytes end-to-end — `output_text`, typed event iteration, monotonic
+`sequence_number`, materialized final `Response` with usage. Facts a client
+author should know:
+
+- **Backend coverage:** same as the Anthropic surface — `qwen4exp` server
+  only, other serve paths answer 404 deliberately.
+- **Stateless v1:** `previous_response_id` and `conversation` reject with a
+  400 that says exactly what to do (send full input history) — the engine
+  keeps no server-side conversation state, and silent acceptance would lose
+  history. `background: true` rejects (no response storage). `store` is
+  accepted and ignored either way (nothing is ever persisted, which is what
+  `store: false` asks for); `include` is accepted and ignored (the extras it
+  names are artifacts this engine never produces, so output honestly omits
+  them).
+- **Input items:** strings, bare or typed messages, `function_call` /
+  `function_call_output` roundtrips (`call_id` round-trips consistently into
+  the tool history). `input_image`/`input_file`/`input_audio` reject with an
+  honest 400 — content is never silently dropped. Unknown item types reject
+  by name.
+- **Tools:** flat `{"type":"function", ...}` definitions only. Hosted
+  built-ins (`web_search`, `code_interpreter`, `file_search`, ...) reject —
+  they cannot execute locally and pretending otherwise would be a lie.
+  `tool_choice` string modes and named-function forcing map onto the same
+  grammar-constrained decoding as the other surfaces.
+- **Structured output:** `text.format` types `json_object`/`json_schema`
+  reject honestly — no constrained decoding for output formats exists on
+  this path yet; `{"type":"text"}` passes.
+- **Reasoning:** thinking is emitted as `reasoning` items with the text in a
+  `summary_text` summary part (streamed via the official
+  `reasoning_summary_*` event tree). `reasoning.effort` maps onto the
+  engine's thinking controls (`none`/`minimal` disable).
+- **Errors:** the native OpenAI envelope `{"error":{"message","type","code"}}`
+  — which is the Responses error contract — passes through un-re-wrapped,
+  preserving statuses and `Retry-After`. `truncation` other than `disabled`
+  rejects: the engine never truncates input silently, context overflow is a
+  hard 400 instead.
+
 ## Download & run
 
 Grab `onyxine-x86_64-windows.zip` from Releases, unpack anywhere:
