@@ -1,5 +1,6 @@
 pub mod api_anthropic;
 pub mod api_responses;
+pub mod connect;
 pub mod appdata;
 pub mod autotune;
 pub mod capreg;
