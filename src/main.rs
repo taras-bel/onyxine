@@ -5685,6 +5685,10 @@ struct Q4Submitted {
     permit: InflightPermit,
     cancel_guard: CancelOnDrop,
     plan: Option<Q4Plan>,
+    /// Encoded prompt length — the Anthropic message_start frame must carry
+    /// input_tokens in its FIRST event, long before the trailing usage
+    /// message exists.
+    prompt_tokens: usize,
 }
 
 /// Tokenize, admit, queue and await the cache plan — the wire-format-
@@ -5730,6 +5734,7 @@ async fn q4_submit(
     } else {
         (None, None)
     };
+    let ids_len = ids.len();
     if state
         .job_tx
         .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4, grammar_lark })
@@ -5749,7 +5754,8 @@ async fn q4_submit(
     } else {
         None
     };
-    Ok(Q4Submitted { rx, permit, cancel_guard, plan })
+    let prompt_tokens = ids_len;
+    Ok(Q4Submitted { rx, permit, cancel_guard, plan, prompt_tokens })
 }
 
 async fn q4_run_request(
@@ -5782,7 +5788,7 @@ async fn q4_run_request(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let Q4Submitted { rx, permit, cancel_guard, plan } = submitted;
+    let Q4Submitted { rx, permit, cancel_guard, plan, prompt_tokens: _ } = submitted;
     if !stream {
         let _permit = permit;
         let _cancel_alive = &cancel_guard;
@@ -6186,12 +6192,6 @@ async fn q4_anthropic_messages(
         Err(e) => return anthropic_invalid(&e.to_string()),
     };
     let stream_wanted = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    if stream_wanted {
-        // Slice C lands the SSE mapping next; until then the honest answer
-        // is refusal before any work is queued, never a silently non-
-        // streaming 200 nor a wasted generation.
-        return anthropic_invalid("streaming is not yet implemented on /v1/messages");
-    }
     let p = match q4_prepare_chat(&state, &headers, &translated) {
         Ok(p) => p,
         Err(_) => return anthropic_invalid("request failed validation against the engine contract"),
@@ -6219,7 +6219,69 @@ async fn q4_anthropic_messages(
             )
         }
     };
-    let Q4Submitted { mut rx, permit, cancel_guard, plan } = submitted;
+    let Q4Submitted { mut rx, permit, cancel_guard, plan, prompt_tokens } = submitted;
+    if stream_wanted {
+        use axum::response::IntoResponse;
+        // The same normalized-event transform the OpenAI stream consumes —
+        // the Anthropic serializer never sees protocol markup, only the
+        // validated event vocabulary.
+        let rx = if let Some(prefill) = native_prefill.clone() {
+            spawn_qwen4_native_stream_transform(rx, prefill, state.clone(), tools_active)
+        } else {
+            spawn_tool_stream_transform(rx, tools_active)
+        };
+        // Forwarder-task shape matches the transform idiom: one input event
+        // can yield several SSE frames (first content also carries
+        // message_start), so a channel-fed stream is the honest primitive.
+        // The guards move in here — when the client disconnects, the send
+        // fails, the task exits, and cancellation reaches the driver exactly
+        // like the OpenAI path's closure capture.
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<Result<axum::response::sse::Event, std::convert::Infallible>>(128);
+        let mut shaper = onyxine::api_anthropic::AnthropicSseShaper::new(&model_id, prompt_tokens);
+        tokio::spawn(async move {
+            let _permit_alive = permit;
+            let _cancel_alive = cancel_guard;
+            let mut rx = rx;
+            while let Some(msg) = rx.recv().await {
+                let input = match msg {
+                    StreamMsg::TokenId(_) => None,
+                    StreamMsg::Text(t) => Some(onyxine::api_anthropic::AnthropicIn::Text(t)),
+                    StreamMsg::Reasoning(t) => Some(onyxine::api_anthropic::AnthropicIn::Reasoning(t)),
+                    StreamMsg::ToolCallStart { name, .. } => {
+                        Some(onyxine::api_anthropic::AnthropicIn::ToolStart { name })
+                    }
+                    StreamMsg::ToolCallArgs { args, .. } => {
+                        Some(onyxine::api_anthropic::AnthropicIn::ToolArgs(args))
+                    }
+                    StreamMsg::Finish(f) => Some(onyxine::api_anthropic::AnthropicIn::Finish(f.to_string())),
+                    StreamMsg::Usage { completion_tokens, .. } => {
+                        Some(onyxine::api_anthropic::AnthropicIn::Usage { output_tokens: completion_tokens })
+                    }
+                    StreamMsg::Err(e) => Some(onyxine::api_anthropic::AnthropicIn::Error(e)),
+                    StreamMsg::End => Some(onyxine::api_anthropic::AnthropicIn::End),
+                };
+                let Some(ev) = input else { continue };
+                for (name, json) in shaper.feed(ev) {
+                    let frame = axum::response::sse::Event::default().event(name).data(json.to_string());
+                    if frame_tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(frame_rx);
+        let mut resp = axum::response::sse::Sse::new(stream)
+            .keep_alive(
+                axum::response::sse::KeepAlive::new()
+                    .interval(std::time::Duration::from_secs(10))
+                    .text("keep-alive"),
+            )
+            .into_response();
+        if let Some(p) = plan {
+            q4_insert_cache_headers(&mut resp, p);
+        }
+        return resp;
+    }
     let _permit = permit;
     let _cancel_alive = &cancel_guard;
     let mut text = String::new();
@@ -10341,18 +10403,149 @@ mod t514_tests {
         assert!(json["error"]["message"].as_str().unwrap().contains("max_tokens"));
     }
 
-    #[tokio::test]
-    async fn anthropic_streaming_rejected_honestly_until_slice_c() {
-        let fx = anthropic_fixture();
-        let body = serde_json::json!({
-            "model": "m", "max_tokens": 10, "stream": true,
-            "messages": [{"role": "user", "content": "x"}]
+    /// Parse an SSE wire body into (event, json) frames. The keep-alive
+    /// comment lines axum interleaves are skipped — they carry no event.
+    fn parse_sse(body: &str) -> Vec<(String, serde_json::Value)> {
+        let mut frames = Vec::new();
+        let mut event = String::new();
+        let mut data = String::new();
+        for block in body.split("\n\n") {
+            event.clear();
+            data.clear();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("event: ") {
+                    event = rest.to_string();
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    data = rest.to_string();
+                }
+            }
+            if !event.is_empty() && !data.is_empty() {
+                frames.push((event.clone(), serde_json::from_str(&data).unwrap_or(serde_json::json!({"_bad": data.clone()}))));
+            }
+        }
+        frames
+    }
+
+    async fn anthropic_sse_roundtrip(
+        app: axum::Router,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, Vec<(String, serde_json::Value)>, String) {
+        use tower::ServiceExt;
+        let resp = app.oneshot(anthropic_post(body)).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let frames = parse_sse(&raw);
+        (status, frames, raw)
+    }
+
+    fn stream_body(extra: serde_json::Value) -> serde_json::Value {
+        let mut b = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 50,
+            "stream": true,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "hi"}]
         });
-        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
-        assert_eq!(json["error"]["type"], "invalid_request_error");
-        // no generation must have been queued for the rejected stream
-        assert!(fx.turns.lock().unwrap().is_empty());
+        if let (Some(dst), Some(src)) = (b.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let _ = &mut b;
+        b
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_text_exact_frame_order() {
+        let fx = anthropic_fixture();
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, "streamed answer<|im_end|>"));
+        let (status, frames, raw) = anthropic_sse_roundtrip(fx.app, stream_body(serde_json::json!({}))).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{raw}");
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.first(), Some(&"message_start"), "{names:?}");
+        assert_eq!(names.last(), Some(&"message_stop"), "{names:?}");
+        assert!(names.contains(&"message_delta"), "{names:?}");
+        // message_start usage carries input_tokens immediately
+        let start = &frames[0].1;
+        assert!(start["message"]["usage"]["input_tokens"].as_u64().unwrap() > 0, "{start}");
+        assert_eq!(start["message"]["content"], serde_json::json!([]));
+        // text deltas concatenate to the full answer
+        let text: String = frames
+            .iter()
+            .filter(|(_, j)| j["delta"]["type"] == "text_delta")
+            .map(|(_, j)| j["delta"]["text"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(text, "streamed answer", "raw: {raw}");
+        // message_delta carries stop_reason + output_tokens together
+        let md = frames.iter().find(|(_, j)| j["type"] == "message_delta").unwrap();
+        assert_eq!(md.1["delta"]["stop_reason"], "end_turn");
+        assert!(md.1["usage"]["output_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_tool_call_single_json_delta() {
+        let fx = anthropic_fixture();
+        let script = "<tool_call>\n<function=get_weather>\n<parameter=city>\nparis\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, script));
+        let body = stream_body(serde_json::json!({
+            "tools": [{
+                "name": "get_weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }]
+        }));
+        let (status, frames, raw) = anthropic_sse_roundtrip(fx.app, body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{raw}");
+        // tool_use block: start carries empty input, exactly one input_json_delta
+        let start_block = frames
+            .iter()
+            .find(|(_, j)| j["type"] == "content_block_start" && j["content_block"]["type"] == "tool_use")
+            .unwrap_or_else(|| panic!("no tool_use block start: {frames:?}"));
+        assert_eq!(start_block.1["content_block"]["input"], serde_json::json!({}));
+        assert!(start_block.1["content_block"]["id"].as_str().unwrap().starts_with("toolu_"));
+        let json_deltas: Vec<&serde_json::Value> = frames
+            .iter()
+            .filter(|(_, j)| j["delta"]["type"] == "input_json_delta")
+            .map(|(_, j)| j)
+            .collect();
+        assert_eq!(json_deltas.len(), 1, "buffered v1 emits exactly one complete-json delta: {json_deltas:?}");
+        let assembled: serde_json::Value = serde_json::from_str(json_deltas[0]["delta"]["partial_json"].as_str().unwrap()).unwrap();
+        assert_eq!(assembled["city"], "paris");
+        let md = frames.iter().find(|(_, j)| j["type"] == "message_delta").unwrap();
+        assert_eq!(md.1["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_thinking_signature_order() {
+        let fx = anthropic_fixture();
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, "pondering</think>the reply<|im_end|>"));
+        // thinking enabled — omit the disabled flag so the default path thinks
+        let mut b = stream_body(serde_json::json!({}));
+        b.as_object_mut().unwrap().remove("thinking");
+        let (status, frames, raw) = anthropic_sse_roundtrip(fx.app, b).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{raw}");
+        // find the thinking block index, verify signature_delta immediately precedes its stop
+        let think_start = frames
+            .iter()
+            .position(|(_, j)| j["type"] == "content_block_start" && j["content_block"]["type"] == "thinking")
+            .expect("thinking block starts");
+        let think_idx = frames[think_start].1["index"].as_u64().unwrap();
+        let stop_pos = frames
+            .iter()
+            .position(|(_, j)| j["type"] == "content_block_stop" && j["index"] == think_idx)
+            .expect("thinking block stops");
+        let before = &frames[stop_pos - 1];
+        assert_eq!(
+            before.1["delta"]["type"], "signature_delta",
+            "the frame immediately before a thinking block stop must be its signature delta: {frames:?}"
+        );
+        // text content still arrives as its own block afterwards
+        let text: String = frames
+            .iter()
+            .filter(|(_, j)| j["delta"]["type"] == "text_delta")
+            .map(|(_, j)| j["delta"]["text"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(text, "the reply");
     }
 
     #[tokio::test]

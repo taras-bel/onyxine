@@ -408,6 +408,263 @@ fn hex24() -> String {
     out
 }
 
+// ---- SSE streaming (slice C) ----------------------------------------------
+//
+// A pure state machine turning the normalized generation events into the
+// Anthropic Messages SSE frame sequence. The ordering contract is strict —
+// message_start first, blocks indexed in emission order, signature_delta
+// immediately before a thinking block's stop, message_delta carrying
+// stop_reason + output_tokens after the last block, message_stop last — so
+// the logic lives here, unit-testable without any HTTP machinery.
+
+/// Wire-format-neutral input events, mirroring the serve layer's normalized
+/// vocabulary. Keeping this enum lib-side means the serve glue is a trivial
+/// one-way mapping and the shaper never sees transport types.
+pub enum AnthropicIn {
+    Reasoning(String),
+    Text(String),
+    /// A validated tool invocation begins; arguments follow as complete-json
+    /// fragments (the buffered parser emits exactly one).
+    ToolStart { name: String },
+    ToolArgs(String),
+    Finish(String),
+    Usage { output_tokens: usize },
+    Error(String),
+    End,
+}
+
+/// One SSE frame: the `event:` name and the JSON payload object.
+pub type SseFrame = (&'static str, Value);
+
+pub struct AnthropicSseShaper {
+    message_id: String,
+    model: String,
+    input_tokens: usize,
+    started: bool,
+    open_block: Option<OpenBlock>,
+    next_index: usize,
+    pending_args: String,
+    pending_stop: Option<String>,
+    saw_calls: bool,
+    errored: bool,
+    terminated: bool,
+}
+
+#[derive(PartialEq)]
+enum OpenBlock {
+    Thinking,
+    Text,
+    ToolUse,
+}
+
+impl AnthropicSseShaper {
+    pub fn new(model: &str, input_tokens: usize) -> Self {
+        Self {
+            message_id: api_anthropic_ids::message_id(),
+            model: model.to_string(),
+            input_tokens,
+            started: false,
+            open_block: None,
+            next_index: 0,
+            pending_args: String::new(),
+            pending_stop: None,
+            saw_calls: false,
+            errored: false,
+            terminated: false,
+        }
+    }
+
+    fn message_start(&self) -> SseFrame {
+        (
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": self.message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": self.model,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": self.input_tokens, "output_tokens": 1},
+                }
+            }),
+        )
+    }
+
+    /// Close whatever block is open, emitting its stop frame — and the
+    /// signature delta first when the closing block is thinking, which the
+    /// SDK's aggregator requires in exactly that order.
+    fn close_block(&mut self, out: &mut Vec<SseFrame>) {
+        let Some(block) = self.open_block.take() else { return };
+        let index = self.next_index - 1;
+        // Buffered tool arguments flush as exactly one input_json_delta
+        // carrying the complete validated object — the spec's safe v1: the
+        // underlying parser may fragment arbitrarily (multi-byte boundaries,
+        // trailing braces), and no client should have to reassemble that.
+        if block == OpenBlock::ToolUse && !self.pending_args.is_empty() {
+            let args = std::mem::take(&mut self.pending_args);
+            out.push((
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": args},
+                }),
+            ));
+        }
+        if block == OpenBlock::Thinking {
+            out.push((
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE},
+                }),
+            ));
+        }
+        out.push((
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": index}),
+        ));
+    }
+
+    fn open(&mut self, block: OpenBlock, content_block: Value, out: &mut Vec<SseFrame>) {
+        self.close_block(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.open_block = Some(block);
+        out.push((
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": content_block,
+            }),
+        ));
+    }
+
+    fn delta(&self, delta: Value, out: &mut Vec<SseFrame>) {
+        let index = self.next_index - 1;
+        out.push((
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+        ));
+    }
+
+    /// Feed one normalized event, receive the frames to write. Ordering
+    /// invariants:
+    /// - the first feed of any kind yields message_start before everything
+    /// - Finish is buffered until Usage arrives, because message_delta must
+    ///   carry stop_reason and output_tokens TOGETHER
+    /// - Error yields the error event and nothing ever follows it — a
+    ///   crashed stream must not end in a fake message_stop
+    pub fn feed(&mut self, ev: AnthropicIn) -> Vec<SseFrame> {
+        let mut out = Vec::new();
+        if self.terminated {
+            return out;
+        }
+        if !self.started {
+            self.started = true;
+            out.push(self.message_start());
+        }
+        match ev {
+            AnthropicIn::Reasoning(t) => {
+                if self.open_block != Some(OpenBlock::Thinking) {
+                    self.open(
+                        OpenBlock::Thinking,
+                        json!({"type": "thinking", "thinking": "", "signature": THINKING_SIGNATURE}),
+                        &mut out,
+                    );
+                }
+                if !t.is_empty() {
+                    self.delta(json!({"type": "thinking_delta", "thinking": t}), &mut out);
+                }
+            }
+            AnthropicIn::Text(t) => {
+                if self.open_block != Some(OpenBlock::Text) {
+                    self.open(OpenBlock::Text, json!({"type": "text", "text": ""}), &mut out);
+                }
+                if !t.is_empty() {
+                    self.delta(json!({"type": "text_delta", "text": t}), &mut out);
+                }
+            }
+            AnthropicIn::ToolStart { name } => {
+                self.saw_calls = true;
+                self.open(
+                    OpenBlock::ToolUse,
+                    json!({
+                        "type": "tool_use",
+                        "id": api_anthropic_ids::toolu_id(),
+                        "name": name,
+                        "input": {},
+                    }),
+                    &mut out,
+                );
+            }
+            AnthropicIn::ToolArgs(args) => {
+                if self.open_block == Some(OpenBlock::ToolUse) {
+                    self.pending_args.push_str(&args);
+                }
+            }
+            AnthropicIn::Finish(reason) => {
+                self.pending_stop = Some(reason);
+            }
+            AnthropicIn::Usage { output_tokens } => {
+                self.close_block(&mut out);
+                let reason = self.pending_stop.take().unwrap_or_else(|| "stop".to_string());
+                out.push((
+                    "message_delta",
+                    json!({
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": stop_reason(&reason, self.saw_calls),
+                            "stop_sequence": null,
+                        },
+                        "usage": {"output_tokens": output_tokens},
+                    }),
+                ));
+            }
+            AnthropicIn::Error(message) => {
+                self.errored = true;
+                self.terminated = true;
+                out.push((
+                    "error",
+                    json!({
+                        "type": "error",
+                        "error": {"type": "api_error", "message": message},
+                    }),
+                ));
+            }
+            AnthropicIn::End => {
+                if !self.errored {
+                    // Defensive: a stream ending without Usage still closes
+                    // its block and delta rather than leaving the aggregator
+                    // hanging — production always sends Usage, so this path
+                    // is unreachable unless the driver contract breaks.
+                    if self.open_block.is_some() || self.pending_stop.is_some() {
+                        self.close_block(&mut out);
+                        let reason = self.pending_stop.take().unwrap_or_else(|| "stop".to_string());
+                        out.push((
+                            "message_delta",
+                            json!({
+                                "type": "message_delta",
+                                "delta": {"stop_reason": stop_reason(&reason, self.saw_calls), "stop_sequence": null},
+                                "usage": {"output_tokens": 0},
+                            }),
+                        ));
+                    }
+                    out.push(("message_stop", json!({"type": "message_stop"})));
+                }
+                self.terminated = true;
+            }
+        }
+        out
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,4 +816,143 @@ mod tests {
         });
         assert!(translate_request(&body).is_err());
     }
+
+    fn drain(shaper: &mut AnthropicSseShaper, evs: Vec<AnthropicIn>) -> Vec<(String, Value)> {
+        let mut all = Vec::new();
+        for ev in evs {
+            for (name, json) in shaper.feed(ev) {
+                all.push((name.to_string(), json));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn sse_simple_text_exact_sequence() {
+        let mut sh = AnthropicSseShaper::new("qwen4", 42);
+        let frames = drain(&mut sh, vec![
+            AnthropicIn::Text("hello ".into()),
+            AnthropicIn::Text("there".into()),
+            AnthropicIn::Finish("stop".into()),
+            AnthropicIn::Usage { output_tokens: 7 },
+            AnthropicIn::End,
+        ]);
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(frames[0].1["message"]["usage"]["input_tokens"], 42);
+        assert_eq!(frames[1].1["content_block"]["type"], "text");
+        assert_eq!(frames[1].1["index"], 0);
+        assert_eq!(frames[2].1["delta"]["text"], "hello ");
+        assert_eq!(frames[3].1["delta"]["text"], "there");
+        assert_eq!(frames[5].1["delta"]["stop_reason"], "end_turn");
+        assert_eq!(frames[5].1["usage"]["output_tokens"], 7);
+    }
+
+    #[test]
+    fn sse_thinking_signature_precedes_block_stop() {
+        let mut sh = AnthropicSseShaper::new("m", 1);
+        let frames = drain(&mut sh, vec![
+            AnthropicIn::Reasoning("deep".into()),
+            AnthropicIn::Text("answer".into()),
+            AnthropicIn::Finish("stop".into()),
+            AnthropicIn::Usage { output_tokens: 3 },
+            AnthropicIn::End,
+        ]);
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        // thinking block: start, delta, then signature delta + stop on transition
+        // text block: start, delta, stop; then message_delta + stop
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",   // thinking idx 0
+                "content_block_delta",   // thinking_delta
+                "content_block_delta",   // signature_delta
+                "content_block_stop",    // idx 0
+                "content_block_start",   // text idx 1
+                "content_block_delta",   // text_delta
+                "content_block_stop",    // idx 1
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(frames[1].1["content_block"]["type"], "thinking");
+        assert_eq!(frames[3].1["delta"]["type"], "signature_delta", "signature delta must immediately precede the thinking block stop");
+        assert_eq!(frames[3].1["index"], 0);
+        assert_eq!(frames[4].1["index"], 0);
+        assert_eq!(frames[5].1["content_block"]["type"], "text");
+        assert_eq!(frames[5].1["index"], 1);
+    }
+
+    #[test]
+    fn sse_tool_use_block_shape_and_stop_reason() {
+        let mut sh = AnthropicSseShaper::new("m", 1);
+        let frames = drain(&mut sh, vec![
+            AnthropicIn::ToolStart { name: "get_weather".into() },
+            AnthropicIn::ToolArgs("{\"city\":\"paris\"}".into()),
+            AnthropicIn::Finish("stop".into()),
+            AnthropicIn::Usage { output_tokens: 20 },
+            AnthropicIn::End,
+        ]);
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+        );
+        let start_block = &frames[1].1["content_block"];
+        assert_eq!(start_block["type"], "tool_use");
+        assert!(start_block["id"].as_str().unwrap().starts_with("toolu_"));
+        assert_eq!(start_block["name"], "get_weather");
+        assert_eq!(start_block["input"], json!({}));
+        assert_eq!(frames[2].1["delta"]["type"], "input_json_delta");
+        assert_eq!(frames[2].1["delta"]["partial_json"], "{\"city\":\"paris\"}");
+        assert_eq!(frames[4].1["delta"]["stop_reason"], "tool_use", "a stream with calls must end tool_use even when the driver says stop");
+    }
+
+    #[test]
+    fn sse_error_frames_end_stream_without_fake_stop() {
+        let mut sh = AnthropicSseShaper::new("m", 1);
+        let frames = drain(&mut sh, vec![
+            AnthropicIn::Text("partial".into()),
+            AnthropicIn::Error("driver died".into()),
+            AnthropicIn::End,
+        ]);
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"error"), "{names:?}");
+        assert!(!names.contains(&"message_stop"), "a crashed stream must never end in a fake message_stop: {names:?}");
+        assert_eq!(frames.iter().find(|(n, _)| n == "error").unwrap().1["error"]["type"], "api_error");
+    }
+
+    #[test]
+    fn sse_mixed_block_indices_increment() {
+        let mut sh = AnthropicSseShaper::new("m", 1);
+        let frames = drain(&mut sh, vec![
+            AnthropicIn::Reasoning("think".into()),
+            AnthropicIn::Text("text".into()),
+            AnthropicIn::ToolStart { name: "f".into() },
+            AnthropicIn::ToolArgs("{}".into()),
+            AnthropicIn::Finish("tool_calls".into()),
+            AnthropicIn::Usage { output_tokens: 9 },
+            AnthropicIn::End,
+        ]);
+        let starts: Vec<u64> = frames
+            .iter()
+            .filter(|(n, _)| n == "content_block_start")
+            .map(|(_, j)| j["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(starts, vec![0, 1, 2], "thinking/text/tool_use indices strictly increment");
+        assert_eq!(frames.iter().find(|(n, _)| n == "message_delta").unwrap().1["delta"]["stop_reason"], "tool_use");
+    }
+
 }
