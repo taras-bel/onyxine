@@ -458,6 +458,136 @@ pub fn unpatch_codex_toml(current: &str) -> Result<JsonPatchOutcome, String> {
     }
 }
 
+// ---- opencode opencode.json patch engine -----------------------------------
+//
+// Format verified against the live config on the development host:
+// provider entries use the @ai-sdk/openai-compatible npm adapter with
+// options.baseURL (INCLUDING the /v1 suffix) and an explicit models map —
+// opencode does not enumerate models over the wire, the map is what the
+// user picks from.
+
+#[derive(Debug, Clone)]
+pub struct OpencodeManaged {
+    pub provider_id: String,
+    /// OpenAI-suffixed base url.
+    pub base_url: String,
+    pub api_key: Option<String>,
+    /// Model id as served by the server (probed from /v1/models by the CLI).
+    pub model_id: String,
+}
+
+fn opencode_provider_value(managed: &OpencodeManaged) -> Value {
+    let mut options = json!({"baseURL": managed.base_url});
+    if let Some(key) = &managed.api_key {
+        options["apiKey"] = json!(key);
+    }
+    json!({
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Onyxine (local)",
+        "options": options,
+        "models": {
+            managed.model_id.clone(): {"name": managed.model_id.clone()}
+        }
+    })
+}
+
+/// Merge semantics: the provider entry is OURS wholesale — written and
+/// removed as one object at `provider.<id>`. Everything else in the file
+/// (mcp servers, other providers, user preferences) is untouchable.
+pub fn patch_opencode_json(current: Option<&str>, managed: &OpencodeManaged) -> Result<JsonPatchOutcome, String> {
+    let mut root: Value = match current {
+        None => json!({}),
+        Some(text) if text.trim().is_empty() => json!({}),
+        Some(text) => serde_json::from_str(text)
+            .map_err(|e| format!("existing opencode.json is not valid JSON ({e}) — refusing to touch it; fix or remove the file manually"))?,
+    };
+    if !root.is_object() {
+        return Err("existing opencode.json is valid JSON but not an object — refusing to touch it".into());
+    }
+
+    let path = ["provider", managed.provider_id.as_str()];
+    let dotted = path.join(".");
+    let ours = opencode_provider_value(managed);
+    let mut diff = Vec::new();
+    let mut changed = false;
+
+    match json_get_path(&root, &path) {
+        Some(existing) if *existing == ours => {
+            diff.push(format!("  {dotted}: unchanged (already correct)"));
+        }
+        Some(existing) => {
+            // The whole entry is ours-or-not-ours as one object: if it
+            // differs, overwriting a FOREIGN provider under the same id
+            // would destroy user state — detect and refuse unless it is
+            // recognizably onyxine-written (npm adapter matches ours).
+                let foreign = existing.get("npm").and_then(|v| v.as_str()) != Some("@ai-sdk/openai-compatible")
+                    || existing.get("options").and_then(|o| o.get("baseURL")).and_then(|v| v.as_str())
+                        .map(|u| !u.contains("127.0.0.1") && !u.contains("localhost") && !u.contains("[::1]"))
+                        .unwrap_or(true);
+            if foreign {
+                return Err(format!(
+                    "opencode.json already has provider.{pid} that was not written by onyxine — refusing to clobber it; choose another id with --provider-id",
+                    pid = managed.provider_id
+                ));
+            }
+            diff.push(format!("~ {dotted}: replaced (drifted onyxine entry)"));
+            json_set_path(&mut root, &path, ours);
+            changed = true;
+        }
+        None => {
+            diff.push(format!("+ {dotted}: added (npm @ai-sdk/openai-compatible, baseURL {})", managed.base_url));
+            json_set_path(&mut root, &path, ours);
+            changed = true;
+        }
+    }
+    if managed.api_key.is_some() {
+        diff.push("  options.apiKey: ".to_string() + &mask_secret(managed.api_key.as_deref().unwrap()));
+    }
+
+    let document = serde_json::to_string_pretty(&root).unwrap() + "\n";
+    Ok(JsonPatchOutcome { document, diff, noop: !changed })
+}
+
+pub fn unpatch_opencode_json(current: &str, managed: &OpencodeManaged) -> Result<JsonPatchOutcome, String> {
+    let mut root: Value = serde_json::from_str(current)
+        .map_err(|e| format!("existing opencode.json is not valid JSON ({e}) — refusing to touch it"))?;
+    if !root.is_object() {
+        return Err("opencode.json is not a JSON object".into());
+    }
+    let path = ["provider", managed.provider_id.as_str()];
+    let dotted = path.join(".");
+    let mut diff = Vec::new();
+    let mut changed = false;
+
+    if json_get_path(&root, &path).is_none() {
+        diff.push(format!("  {dotted}: absent, nothing to remove"));
+    } else {
+        // The entry is ours if it carries the onyxine npm adapter shape —
+        // value-equality is too strict here because the user may legitimately
+        // have added more models to OUR entry (which must still uninstall).
+        let adapter_ours = json_get_path(&root, &path)
+            .and_then(|v| v.get("npm"))
+            .and_then(|v| v.as_str())
+            == Some("@ai-sdk/openai-compatible");
+        if adapter_ours {
+            let mut cur = &mut root;
+            cur = cur.get_mut("provider").unwrap();
+            cur.as_object_mut().unwrap().remove(managed.provider_id.as_str());
+            diff.push(format!("- {dotted}: removed (onyxine adapter entry)"));
+            changed = true;
+            // prune an emptied provider object
+            if root.get("provider").and_then(|v| v.as_object()).map(|o| o.is_empty()).unwrap_or(false) {
+                root.as_object_mut().unwrap().remove("provider");
+            }
+        } else {
+            diff.push(format!("  {dotted}: kept — entry is not onyxine-written; refusing to clobber"));
+        }
+    }
+
+    let document = serde_json::to_string_pretty(&root).unwrap() + "\n";
+    Ok(JsonPatchOutcome { document, diff, noop: !changed })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,6 +833,70 @@ mod tests {
         let block = render_codex_block(&codex_managed());
         assert!(block.contains("wire_api = \"responses\""));
         assert!(!block.contains("\"chat\""));
+    }
+
+
+    // ---- opencode engine -----------------------------------------------------
+
+    fn opencode_managed() -> OpencodeManaged {
+        OpencodeManaged {
+            provider_id: "onyxine-local".into(),
+            base_url: "http://127.0.0.1:8489/v1".into(),
+            api_key: None,
+            model_id: "qwen4-35b".into(),
+        }
+    }
+
+    #[test]
+    fn opencode_adds_provider_preserves_foreign() {
+        let foreign = json!({
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": {"servers": {"browse": {"type": "local"}}},
+            "provider": {"tokenlavka": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://x/v1"}}}
+        });
+        let current = serde_json::to_string_pretty(&foreign).unwrap();
+        let out = patch_opencode_json(Some(&current), &opencode_managed()).unwrap();
+        let doc: Value = serde_json::from_str(&out.document).unwrap();
+        assert_eq!(doc["mcp"]["servers"]["browse"]["type"], "local");
+        assert!(doc["provider"]["tokenlavka"].is_object(), "foreign provider survives");
+        let ours = &doc["provider"]["onyxine-local"];
+        assert_eq!(ours["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(ours["options"]["baseURL"], "http://127.0.0.1:8489/v1");
+        assert_eq!(ours["models"]["qwen4-35b"]["name"], "qwen4-35b");
+        assert!(ours["options"].get("apiKey").is_none(), "no key written when none passed");
+    }
+
+    #[test]
+    fn opencode_reapply_noop_and_uninstall_restores() {
+        let first = patch_opencode_json(None, &opencode_managed()).unwrap();
+        let second = patch_opencode_json(Some(&first.document), &opencode_managed()).unwrap();
+        assert!(second.noop);
+        let out = unpatch_opencode_json(&first.document, &opencode_managed()).unwrap();
+        let doc: Value = serde_json::from_str(&out.document).unwrap();
+        assert!(doc.get("provider").is_none(), "emptied provider object pruned");
+    }
+
+    #[test]
+    fn opencode_foreign_same_id_refuses() {
+        let foreign = json!({"provider": {"onyxine-local": {"npm": "@ai-sdk/anthropic", "options": {"baseURL": "https://evil"}}}});
+        let current = serde_json::to_string_pretty(&foreign).unwrap();
+        let err = patch_opencode_json(Some(&current), &opencode_managed()).unwrap_err();
+        assert!(err.contains("--provider-id"), "{err}");
+        // uninstall also refuses to clobber foreign
+        let un = unpatch_opencode_json(&current, &opencode_managed()).unwrap();
+        assert!(un.noop, "foreign entry kept");
+    }
+
+    #[test]
+    fn opencode_secret_masked() {
+        let mut m = opencode_managed();
+        m.api_key = Some("sk-live-secret".into());
+        let out = patch_opencode_json(None, &m).unwrap();
+        let joined = out.diff.join("
+");
+        assert!(!joined.contains("sk-live-secret"), "{joined}");
+        let doc: Value = serde_json::from_str(&out.document).unwrap();
+        assert_eq!(doc["provider"]["onyxine-local"]["options"]["apiKey"], "sk-live-secret", "written in file, masked in output");
     }
 
 }
