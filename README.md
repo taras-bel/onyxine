@@ -172,3 +172,8 @@ on a toolkit machine and commit the regenerated `src/cuda/prebuilt/`.
 
 Contains vendored MMQ kernel infrastructure from llama.cpp (MIT) — see
 `src/cuda/mmq/ATTRIBUTION.md`.
+
+Constrained decoding (T2-07) uses the `llguidance` crate v1.11.0 (MIT,
+Microsoft — https://github.com/microsoft/llguidance) with its `toktrie`
+(MIT) and `derivre` (MIT) dependencies, built with `default-features = false`
+so its optional rayon parallelism never enters the worker threads.

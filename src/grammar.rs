@@ -405,6 +405,7 @@ pub fn build_xml_dialect_lark(
     mode: GrammarMode,
     tc_open: u32,
     tc_close: u32,
+    think_close: Option<u32>,
 ) -> Result<String> {
     if tools.is_empty() {
         bail!("build_xml_dialect_lark with no tools — caller must not constrain");
@@ -500,7 +501,24 @@ pub fn build_xml_dialect_lark(
     let mut g = String::with_capacity(1024);
     let at_least_one = matches!(mode, GrammarMode::Required | GrammarMode::Named(_));
     if at_least_one {
-        g.push_str("start: (f_call)+ TEXT\n");
+        // Strict required semantics: mask-based constraint can only forbid,
+        // never prefer. With a free-text prefix legal before the first call,
+        // a reluctant model rambles inside it until max_tokens and the
+        // client receives no call at all — the exact semantic `required`
+        // exists to prevent. The first call therefore starts IMMEDIATELY:
+        // the control token is the only legal opening. When generation
+        // starts inside an open think block, think content is free text
+        // closed by the think-close control token; skipping that structure
+        // would force the call into the think position and corrupt the
+        // protocol stream the parser then cannot read.
+        match think_close {
+            Some(tc) => g.push_str(&format!("start: TEXT <[{}]> f_req (f_call)* TEXT\n", tc)),
+            None => g.push_str("start: f_req (f_call)* TEXT\n"),
+        }
+        g.push_str(&format!(
+            "f_req: <[{}]> \"\\n\" f_chain \"\\n\" <[{}]>\n",
+            tc_open, tc_close
+        ));
     } else {
         g.push_str("start: (f_call)* TEXT\n");
     }

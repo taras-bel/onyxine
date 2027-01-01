@@ -5959,8 +5959,22 @@ async fn q4_chat_completions(
     if let Err(e) = enforce_tool_choice_capability(&body, native_qwen4) {
         return render_error_response(&e);
     }
+    // The think layout decides BOTH the native prefill and the grammar's
+    // start position — they must never disagree, or a strict-required call
+    // would be forced into the think position and corrupt the protocol.
+    let think_layout_close: Option<u32> = if native_qwen4 {
+        let (enable_thinking, reasoning_effort) = qwen4_thinking_controls(&body);
+        let effort = onyxine::qwen4proto::normalize_thinking_controls(enable_thinking, reasoning_effort.as_deref()).unwrap_or("high");
+        if effort == "off" {
+            None
+        } else {
+            onyxine::qwen4proto::resolve_control_ids(&state.tok).ok().map(|c| c.think_close)
+        }
+    } else {
+        None
+    };
     let grammar_lark = if native_qwen4 {
-        match grammar_lark_for_request(&body) {
+        match grammar_lark_for_request(&body, think_layout_close) {
             Ok(g) => g,
             Err(e) => return render_error_response(&e),
         }
@@ -6868,7 +6882,10 @@ fn effective_tools_active(body: &serde_json::Value) -> bool {
 /// 400s: the client asked for something the grammar layer cannot express or
 /// validate — a named tool that does not exist is a client bug, and an
 /// inexpressible schema must fail loudly rather than silently unconstrain.
-fn grammar_lark_for_request(body: &serde_json::Value) -> Result<Option<String>, RenderPromptError> {
+fn grammar_lark_for_request(
+    body: &serde_json::Value,
+    think_close: Option<u32>,
+) -> Result<Option<String>, RenderPromptError> {
     if !effective_tools_active(body) {
         return Ok(None);
     }
@@ -6936,7 +6953,7 @@ fn grammar_lark_for_request(body: &serde_json::Value) -> Result<Option<String>, 
     // constants keeps the coupling explicit.
     const TC_OPEN: u32 = 248058;
     const TC_CLOSE: u32 = 248059;
-    match onyxine::grammar::build_xml_dialect_lark(&specs, mode, TC_OPEN, TC_CLOSE) {
+    match onyxine::grammar::build_xml_dialect_lark(&specs, mode, TC_OPEN, TC_CLOSE, think_close) {
         Ok(lark) => Ok(Some(lark)),
         Err(e) => {
             eprintln!("[grammar] schema not expressible, honest 400: {e}");
@@ -8978,9 +8995,9 @@ mod t511_tests {
     fn grammar_activation_gates_correctly() {
         // no tools -> no grammar
         let plain = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
-        assert!(grammar_lark_for_request(&plain).unwrap().is_none());
+        assert!(grammar_lark_for_request(&plain, None).unwrap().is_none());
         // tools + auto -> grammar, optional calls
-        let lark = grammar_lark_for_request(&weather_tools_body())
+        let lark = grammar_lark_for_request(&weather_tools_body(), None)
             .unwrap()
             .expect("auto with tools must produce a grammar");
         assert!(lark.contains("start: (f_call)* TEXT"), "auto mode: {lark}");
@@ -8988,28 +9005,28 @@ mod t511_tests {
         // required -> at-least-one start rule
         let mut req = weather_tools_body();
         req["tool_choice"] = serde_json::json!("required");
-        let lark = grammar_lark_for_request(&req).unwrap().expect("required grammar");
-        assert!(lark.contains("start: (f_call)+ TEXT"), "required mode: {lark}");
+        let lark = grammar_lark_for_request(&req, None).unwrap().expect("required grammar");
+        assert!(lark.contains("start: f_req (f_call)* TEXT"), "strict required mode: {lark}");
         // none -> suppressed entirely
         let mut none = weather_tools_body();
         none["tool_choice"] = serde_json::json!("none");
-        assert!(grammar_lark_for_request(&none).unwrap().is_none());
+        assert!(grammar_lark_for_request(&none, None).unwrap().is_none());
         // raw prompt -> client-owned, never constrained
         let mut raw = weather_tools_body();
         raw["prompt"] = serde_json::json!("pre-rendered");
-        assert!(grammar_lark_for_request(&raw).unwrap().is_none());
+        assert!(grammar_lark_for_request(&raw, None).unwrap().is_none());
     }
 
     #[test]
     fn grammar_named_choice_filters_and_validates() {
         let mut body = weather_tools_body();
         body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "get_weather"}});
-        let lark = grammar_lark_for_request(&body).unwrap().expect("named grammar");
+        let lark = grammar_lark_for_request(&body, None).unwrap().expect("named grammar");
         assert!(lark.contains("<function=get_weather>"), "{lark}");
-        assert!(lark.contains("start: (f_call)+ TEXT"), "named forces a call: {lark}");
+        assert!(lark.contains("start: f_req (f_call)* TEXT"), "named forces a call strictly: {lark}");
         // a name that is not declared is a client error, honestly 400-mapped
         body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "nonexistent"}});
-        let err = grammar_lark_for_request(&body).unwrap_err();
+        let err = grammar_lark_for_request(&body, None).unwrap_err();
         assert!(matches!(err, RenderPromptError::Template(_)), "{err:?}");
     }
 

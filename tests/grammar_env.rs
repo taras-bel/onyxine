@@ -523,6 +523,7 @@ fn xml_dialect_mask_loop() {
         onyxine::grammar::GrammarMode::Auto,
         TC_OPEN,
         TC_CLOSE,
+        None,
     )
     .expect("xml grammar builds");
     println!("--- generated xml lark ---\n{lark}");
@@ -700,5 +701,79 @@ fn xml_dialect_mask_loop() {
         assert!(p.allowed(TC_OPEN), "trigger must be available in free text");
         assert!(p.allowed(IM_END), "im_end must be legal at start in auto");
         println!("xml auto invariant: wide start mask");
+    }
+
+    // --- strict required: the trigger is the ONLY legal opening token ---
+    {
+        let strict = onyxine::grammar::build_xml_dialect_lark(
+            &tools,
+            onyxine::grammar::GrammarMode::Required,
+            TC_OPEN,
+            TC_CLOSE,
+            None,
+        )
+        .expect("strict grammar builds");
+        let mut p = Probe::new(&env, &strict);
+        p.mask();
+        assert!(p.allowed(TC_OPEN), "strict required must open with the trigger");
+        assert!(!p.allowed(IM_END), "im_end illegal at strict start");
+        let hello = model.tok.encode("Hello");
+        for &tok in &hello {
+            assert!(
+                !p.allowed(tok),
+                "free text must be illegal at strict-required start (token {tok})"
+            );
+        }
+        let n = p.num_allowed();
+        assert!(n < 50, "strict start mask must be narrow, got {n}");
+        // and the full forced call flows legally after the forced opening.
+        p.feed(TC_OPEN, "forced opening");
+        p.feed_text(
+            &model.tok,
+            "
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+",
+            "forced body",
+        );
+        p.feed(TC_CLOSE, "forced close");
+        println!("xml strict required: trigger-only opening, forced call flows");
+    }
+
+    // --- think-aware strict: free think text first, then the forced call ---
+    {
+        const THINK_CLOSE: u32 = 248069;
+        let think_strict = onyxine::grammar::build_xml_dialect_lark(
+            &tools,
+            onyxine::grammar::GrammarMode::Required,
+            TC_OPEN,
+            TC_CLOSE,
+            Some(THINK_CLOSE),
+        )
+        .expect("think-aware strict grammar builds");
+        let mut p = Probe::new(&env, &think_strict);
+        p.mask();
+        // inside think: free text legal, trigger illegal (calls do not
+        // belong inside reasoning), im_end illegal.
+        let hello = model.tok.encode("Let");
+        assert!(
+            hello.iter().any(|&t| p.allowed(t)),
+            "think text must flow at start"
+        );
+        assert!(!p.allowed(TC_OPEN), "trigger illegal inside think");
+        assert!(p.allowed(THINK_CLOSE), "think close must be available");
+        p.feed_text(&model.tok, "The user needs weather. ", "think content");
+        p.feed(THINK_CLOSE, "think close");
+        // after the close: strict force — trigger only.
+        p.mask();
+        assert!(p.allowed(TC_OPEN), "trigger forced after think close");
+        let text_tok = model.tok.encode("Sure");
+        for &tok in &text_tok {
+            assert!(!p.allowed(tok), "answer text illegal after think close in strict mode");
+        }
+        println!("xml think-aware strict: think flows, then forced trigger");
     }
 }
