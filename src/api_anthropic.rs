@@ -310,6 +310,9 @@ pub struct NormalizedResponse {
     pub finish: String,
     pub input_tokens: usize,
     pub output_tokens: usize,
+    /// Prefix-cache reuse — real data from the engine usage event, exposed
+    /// on wire formats that carry it (Responses input_tokens_details).
+    pub cached_tokens: usize,
 }
 
 /// Map internal finish vocabulary into Anthropic stop_reason. tool_calls
@@ -807,6 +810,7 @@ mod tests {
             finish: "tool_calls".into(),
             input_tokens: 10,
             output_tokens: 20,
+            cached_tokens: 0,
         };
         let out = shape_message_response(&resp, "qwen4");
         assert!(out["id"].as_str().unwrap().starts_with("msg_"));

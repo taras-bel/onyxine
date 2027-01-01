@@ -6380,6 +6380,7 @@ async fn q4_anthropic_messages(
             finish: finish.to_string(),
             input_tokens: pt,
             output_tokens: ct,
+            cached_tokens: _cached,
         }
     } else {
         let (content, calls) = shape_tool_call_message(&text, tools_active);
@@ -6390,6 +6391,7 @@ async fn q4_anthropic_messages(
             finish: finish.to_string(),
             input_tokens: pt,
             output_tokens: ct,
+            cached_tokens: _cached,
         }
     };
     let mut resp = axum::Json(onyxine::api_anthropic::shape_message_response(&normalized, &model_id)).into_response();
