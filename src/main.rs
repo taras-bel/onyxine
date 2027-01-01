@@ -4138,6 +4138,10 @@ struct Q4Job {
     plan_tx: Option<tokio::sync::oneshot::Sender<Q4Plan>>,
     /// T5-12: emit per-token ids for control-id-level qwen4 protocol parsing.
     native_qwen4: bool,
+    /// T2-07/T5-13: prebuilt lark grammar for constrained tool-call decoding.
+    /// Built in the async handler (cheap string formatting); the Earley
+    /// compile happens in the driver where CPU work belongs.
+    grammar_lark: Option<String>,
 }
 
 /// Pure alignment oracle for the serialized qwen4exp session. It deliberately
@@ -4918,6 +4922,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
             eprintln!("[qwen4exp-server] driver ready");
             let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
             let dtok = Tokenizer::from_gguf(&gg2).expect("driver tokenizer");
+            let mut genv_cache: Option<onyxine::grammar::GrammarEnv> = None;
             loop {
                 // Idle aliveness proof, same contract as the cont scheduler:
                 // a quiet server must heartbeat or it reads as wedged after
@@ -4968,6 +4973,15 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                     }
                     let native_tap = job.native_qwen4;
                     let tx2 = job.tx.clone();
+                    // T2-07: the tokenizer environment is built lazily on the
+                    // first constrained request — the trie walk over ~250k
+                    // tokens is a one-time cost no grammarless deployment
+                    // should pay at startup.
+                    if job.grammar_lark.is_some() && genv_cache.is_none() {
+                        let t0 = std::time::Instant::now();
+                        genv_cache = onyxine::grammar::GrammarEnv::new(&dtok).ok();
+                        eprintln!("[grammar] tokenizer env built in {:.1}ms", t0.elapsed().as_secs_f64() * 1e3);
+                    }
                     q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, plan, &driver_health, |bytes| {
                         tick.tick();
                         job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
@@ -4975,7 +4989,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                         if native_tap {
                             job_send(&tx2, StreamMsg::TokenId(id));
                         }
-                    })
+                    }, genv_cache.as_ref(), job.grammar_lark.as_deref())
                 }));
                 match r {
                     Ok(Ok((pt, ct, finish, cached))) => {
@@ -5115,6 +5129,8 @@ fn q4_drive(
     health: &ServerHealth,
     mut sink: impl FnMut(&[u8]) -> bool,
     mut token_sink: impl FnMut(u32),
+    genv: Option<&onyxine::grammar::GrammarEnv>,
+    grammar_lark: Option<&str>,
 ) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
 
@@ -5237,9 +5253,52 @@ fn q4_drive(
     let mut generated = 0usize;
     let mut finish = "length";
 
+    // T2-07: constrained decoding session. Compiled per request — grammars
+    // differ by tool set, and the Earley compile is milliseconds against the
+    // minutes a CPU decode or the seconds a GPU decode take. Compile failure
+    // is a honest job error: the alternative — silently decoding
+    // unconstrained — is exactly the disease this feature exists to kill.
+    let mut grammar_session = match (genv, grammar_lark) {
+        (Some(env), Some(lark)) => {
+            let t0 = std::time::Instant::now();
+            let constraint = env
+                .compile_lark(lark)
+                .map_err(|e| anyhow::anyhow!("grammar compile failed: {e}"))?;
+            eprintln!("[grammar] compiled in {:.1}ms", t0.elapsed().as_secs_f64() * 1e3);
+            Some(onyxine::grammar::GrammarSession::new(constraint))
+        }
+        (None, Some(_)) => {
+            anyhow::bail!("grammar requested but the tokenizer environment is unavailable");
+        }
+        _ => None,
+    };
+    // Cancellation plumbing: the driver polls the disconnect flag every 16
+    // tokens anyway; routing it into the parser's own cancellation handle
+    // keeps a long mask computation from outliving the client, per spec.
+    let grammar_cancel = grammar_session.as_mut().map(|g| g.cancellation_handle());
+
     for _ in 0..params.max_tokens {
         if generated % 16 == 0 && cancelled(sess) {
+            if let Some(h) = &grammar_cancel {
+                h.cancel();
+            }
             anyhow::bail!("cancelled: client disconnected during decode");
+        }
+        // The grammar constrains AFTER the forward pass produced raw logits
+        // and BEFORE any sampling decision — penalties and temperature then
+        // operate inside the licensed set: -inf survives every affine logit
+        // transform, so mask-then-penalize and penalize-then-mask coincide.
+        if let Some(gs) = grammar_session.as_mut() {
+            match gs.constrain_logits(&mut logits) {
+                Ok(onyxine::grammar::GrammarStep::Sample) => {}
+                Ok(onyxine::grammar::GrammarStep::Stop) => {
+                    finish = "stop";
+                    break;
+                }
+                Err(e) => {
+                    anyhow::bail!("grammar constraint failed: {e}");
+                }
+            }
         }
         let next = if params.temperature <= 0.0 {
             onyxine::sample::greedy(&logits, params, &recent)
@@ -5251,6 +5310,15 @@ fn q4_drive(
             break;
         }
         token_sink(next);
+        // Parser commits track exactly the tokens sampled into the stream.
+        // The only divergence — a token emitted but never forwarded because
+        // the client vanished mid-chunk — is irrelevant: generation is over
+        // and both states are dropped together.
+        if let Some(gs) = grammar_session.as_mut() {
+            if let Err(e) = gs.commit(next) {
+                anyhow::bail!("grammar commit failed: {e}");
+            }
+        }
         let piece = tok.decode_bytes(&[next]);
         out_bytes.extend_from_slice(&piece);
         // Emit the longest valid-UTF-8 prefix; keep the tail buffered so
@@ -5606,6 +5674,7 @@ async fn q4_run_request(
     rendered_by_gguf_jinja: bool,
     tools_active: bool,
     native_think_prefill: Option<Vec<u32>>,
+    grammar_lark: Option<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
@@ -5644,7 +5713,7 @@ async fn q4_run_request(
     };
     if state
         .job_tx
-        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4: native_think_prefill.is_some() })
+        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4: native_think_prefill.is_some(), grammar_lark })
         .is_err()
     {
         return error_driver_down("generation failed: driver thread is not running");
@@ -5883,6 +5952,21 @@ async fn q4_chat_completions(
     };
     let session_key = q4_session_key(&headers, &body);
     let native_qwen4 = q4_native_active(&state.template, &body);
+    // T2-07/T5-13 capability gate: the XML grammar exists for the native
+    // qwen4 protocol path. The gguf-jinja rendering path cannot vouch for
+    // the emission dialect the same way, so required/named stay honestly
+    // rejected there even though the model is the same.
+    if let Err(e) = enforce_tool_choice_capability(&body, native_qwen4) {
+        return render_error_response(&e);
+    }
+    let grammar_lark = if native_qwen4 {
+        match grammar_lark_for_request(&body) {
+            Ok(g) => g,
+            Err(e) => return render_error_response(&e),
+        }
+    } else {
+        None
+    };
     let rendered_by_gguf_jinja = !native_qwen4 && request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
     let segments = match if native_qwen4 {
         render_qwen4_native_segments(&body)
@@ -5923,7 +6007,7 @@ async fn q4_chat_completions(
     } else {
         None
     };
-    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja, effective_tools_active(&body), native_prefill).await
+    q4_run_request(state, segments, params, model_id, true, stream, include_usage, session_key, rendered_by_gguf_jinja, effective_tools_active(&body), native_prefill, grammar_lark).await
 }
 
 async fn q4_completions(
@@ -5936,6 +6020,9 @@ async fn q4_completions(
         Err(resp) => return resp,
     };
     let session_key = q4_session_key(&headers, &body);
+    if let Err(e) = enforce_tool_choice_capability(&body, false) {
+        return render_error_response(&e);
+    }
     let rendered_by_gguf_jinja = request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
     let segments = match render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()) {
         Ok(v) => v,
@@ -5956,7 +6043,7 @@ async fn q4_completions(
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key, rendered_by_gguf_jinja, false, None).await
+    q4_run_request(state, segments, params, model_id, false, stream, include_usage, session_key, rendered_by_gguf_jinja, false, None, None).await
 }
 
 async fn chat_completions(
@@ -5968,6 +6055,11 @@ async fn chat_completions(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    // The generic engine path has no grammar integration yet — required and
+    // named tool_choice stay honest rejections here.
+    if let Err(e) = enforce_tool_choice_capability(&body, false) {
+        return render_error_response(&e);
+    }
     let rendered_by_gguf_jinja = request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
     let segments = match render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()) {
         Ok(v) => v,
@@ -6027,6 +6119,9 @@ async fn completions(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if let Err(e) = enforce_tool_choice_capability(&body, false) {
+        return render_error_response(&e);
+    }
     let rendered_by_gguf_jinja = request_rendered_by_gguf_jinja(&state.template, state.gguf_template.as_ref(), &body);
     let segments = match render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()) {
         Ok(v) => v,
@@ -6690,29 +6785,63 @@ fn extract_tools_array(body: &serde_json::Value) -> Result<Option<Vec<serde_json
     }
 }
 
-/// Validate the OpenAI tool_choice value and classify it. `required` and
-/// the named-function form need constrained decoding the engine does not
-/// have yet — they are rejected honestly rather than silently downgraded to
-/// `auto`, because a client asking for a mandatory call and getting free
-/// text is exactly the silent-ignore disease at the semantic level.
+/// Validate the OpenAI tool_choice value syntactically. `required` and the
+/// named-function form are legal inputs — whether they can be honored is a
+/// question of constrained-decoding capability, which the render layer does
+/// not know; handlers enforce that with enforce_tool_choice_capability below
+/// so the honest rejection lands exactly on the serve paths without a
+/// grammar, never silently downgraded to `auto`.
 fn check_tool_choice(body: &serde_json::Value) -> Result<(), RenderPromptError> {
     match body.get("tool_choice") {
         None | Some(serde_json::Value::Null) => Ok(()),
-        Some(serde_json::Value::String(v)) if v == "auto" || v == "none" => Ok(()),
-        Some(serde_json::Value::String(v)) if v == "required" => Err(RenderPromptError::ToolsUnsupported(
-            "tool_choice 'required' needs constrained decoding, which is not implemented yet; use 'auto' or 'none'"
-                .to_string(),
-        )),
+        Some(serde_json::Value::String(v)) if v == "auto" || v == "none" || v == "required" => Ok(()),
         Some(serde_json::Value::String(_)) => Err(RenderPromptError::Template(
-            onyxine::chattpl::ChatTemplateError::InvalidInput("tool_choice must be 'auto', 'none', or a function specifier"),
+            onyxine::chattpl::ChatTemplateError::InvalidInput("tool_choice must be 'auto', 'none', 'required', or a function specifier"),
         )),
-        Some(serde_json::Value::Object(_)) => Err(RenderPromptError::ToolsUnsupported(
-            "named tool_choice needs constrained decoding, which is not implemented yet; use 'auto' or 'none'"
-                .to_string(),
-        )),
+        Some(serde_json::Value::Object(o)) => {
+            // OpenAI shape: {"type": "function", "function": {"name": "..."}}.
+            let valid = o.get("type").and_then(|v| v.as_str()) == Some("function")
+                && o.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| !n.is_empty());
+            if valid {
+                Ok(())
+            } else {
+                Err(RenderPromptError::Template(
+                    onyxine::chattpl::ChatTemplateError::InvalidInput(
+                        "object tool_choice must be {\"type\": \"function\", \"function\": {\"name\": ...}}",
+                    ),
+                ))
+            }
+        }
         Some(_) => Err(RenderPromptError::Template(
             onyxine::chattpl::ChatTemplateError::InvalidInput("tool_choice must be a string or object"),
         )),
+    }
+}
+
+/// Semantic honesty gate, enforced at the handler layer where the serve
+/// path's constrained-decoding capability is known. `required` and the
+/// named-function form demand a grammar; without one the honest answer is a
+/// rejection, because silently answering with free text is the silent-ignore
+/// disease at the semantic level.
+fn enforce_tool_choice_capability(body: &serde_json::Value, constrained: bool) -> Result<(), RenderPromptError> {
+    if constrained {
+        return Ok(());
+    }
+    let needs = match body.get("tool_choice") {
+        Some(serde_json::Value::String(v)) if v == "required" => {
+            Some("tool_choice 'required' needs constrained decoding, which this serve path does not have; use 'auto' or 'none'")
+        }
+        Some(serde_json::Value::Object(_)) => {
+            Some("named tool_choice needs constrained decoding, which this serve path does not have; use 'auto' or 'none'")
+        }
+        _ => None,
+    };
+    match needs {
+        Some(msg) => Err(RenderPromptError::ToolsUnsupported(msg.to_string())),
+        None => Ok(()),
     }
 }
 
@@ -6731,6 +6860,93 @@ fn effective_tools_active(body: &serde_json::Value) -> bool {
     request_has_tools(body)
         && !tool_choice_is_none(body)
         && body.get("prompt").and_then(|v| v.as_str()).is_none()
+}
+
+/// T2-07/T5-13: compute the constrained-decoding grammar for a request on
+/// the qwen4exp native path. Returns None when nothing should constrain
+/// generation (no tools, tool_choice "none", raw prompt). Errors are honest
+/// 400s: the client asked for something the grammar layer cannot express or
+/// validate — a named tool that does not exist is a client bug, and an
+/// inexpressible schema must fail loudly rather than silently unconstrain.
+fn grammar_lark_for_request(body: &serde_json::Value) -> Result<Option<String>, RenderPromptError> {
+    if !effective_tools_active(body) {
+        return Ok(None);
+    }
+    let Some(tools) = extract_tools_array(body)? else {
+        return Ok(None);
+    };
+    // mode + optional filtering for the named form
+    let mut tools = tools;
+    let mut named_choice = String::new();
+    let mode = match body.get("tool_choice") {
+        Some(serde_json::Value::String(v)) if v == "required" => onyxine::grammar::GrammarMode::Required,
+        Some(serde_json::Value::Object(o)) => {
+            named_choice = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = &named_choice;
+            let before = tools.len();
+            tools.retain(|t| {
+                t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) == Some(name.as_str())
+            });
+            if tools.len() != 1 || before == 0 {
+                return Err(RenderPromptError::Template(
+                    onyxine::chattpl::ChatTemplateError::InvalidInput(
+                        "tool_choice names a function that is not declared in tools",
+                    ),
+                ));
+            }
+            onyxine::grammar::GrammarMode::Named(name.as_str())
+        }
+        _ => onyxine::grammar::GrammarMode::Auto,
+    };
+    let mut specs = Vec::new();
+    // The ToolSpec borrows the schema, so the extracted values must outlive
+    // the builder call — collect owned copies first.
+    let mut owned: Vec<(String, serde_json::Value)> = Vec::new();
+    for t in &tools {
+        let name = t
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            return Err(RenderPromptError::Template(
+                onyxine::chattpl::ChatTemplateError::InvalidInput("every tool must carry function.name"),
+            ));
+        }
+        let params = t
+            .get("function")
+            .and_then(|f| f.get("parameters"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+        owned.push((name, params));
+    }
+    for (name, params) in &owned {
+        specs.push(onyxine::grammar::ToolSpec {
+            name,
+            parameters: params,
+        });
+    }
+    // qwen4exp control ids are arch-fixed, but resolving through the proto
+    // constants keeps the coupling explicit.
+    const TC_OPEN: u32 = 248058;
+    const TC_CLOSE: u32 = 248059;
+    match onyxine::grammar::build_xml_dialect_lark(&specs, mode, TC_OPEN, TC_CLOSE) {
+        Ok(lark) => Ok(Some(lark)),
+        Err(e) => {
+            eprintln!("[grammar] schema not expressible, honest 400: {e}");
+            Err(RenderPromptError::Template(
+            onyxine::chattpl::ChatTemplateError::InvalidInput(
+                "tool schema is not expressible as a decoding grammar",
+            ),
+        ))
+        }
+    }
 }
 
 fn request_has_tools(body: &serde_json::Value) -> bool {
@@ -8736,19 +8952,73 @@ mod t511_tests {
     }
 
     #[test]
-    fn tool_choice_required_is_an_honest_unsupported_error() {
+    fn tool_choice_required_is_capability_gated_not_syntax_rejected() {
+        // T2-07 changed the contract: `required` is legal input. Serve paths
+        // with a decoding grammar honor it; paths without one reject it at
+        // the handler-level capability gate — never silently downgrade.
         let mut body = weather_tools_body();
         body["tool_choice"] = serde_json::json!("required");
-        let err = render_segments(&body, "chatml").unwrap_err();
+        render_segments(&body, "chatml").expect("required is valid syntax since T2-07");
+        let err = enforce_tool_choice_capability(&body, false).unwrap_err();
         assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
+        enforce_tool_choice_capability(&body, true).expect("grammar-capable paths accept required");
     }
 
     #[test]
-    fn tool_choice_named_function_is_an_honest_unsupported_error() {
+    fn tool_choice_named_function_is_capability_gated_not_syntax_rejected() {
         let mut body = weather_tools_body();
         body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "get_weather"}});
-        let err = render_segments(&body, "chatml").unwrap_err();
+        render_segments(&body, "chatml").expect("named tool_choice is valid syntax since T2-07");
+        let err = enforce_tool_choice_capability(&body, false).unwrap_err();
         assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
+        enforce_tool_choice_capability(&body, true).expect("grammar-capable paths accept named");
+    }
+
+    #[test]
+    fn grammar_activation_gates_correctly() {
+        // no tools -> no grammar
+        let plain = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert!(grammar_lark_for_request(&plain).unwrap().is_none());
+        // tools + auto -> grammar, optional calls
+        let lark = grammar_lark_for_request(&weather_tools_body())
+            .unwrap()
+            .expect("auto with tools must produce a grammar");
+        assert!(lark.contains("start: (f_call)* TEXT"), "auto mode: {lark}");
+        assert!(lark.contains("<[248058]>"), "control token trigger: {lark}");
+        // required -> at-least-one start rule
+        let mut req = weather_tools_body();
+        req["tool_choice"] = serde_json::json!("required");
+        let lark = grammar_lark_for_request(&req).unwrap().expect("required grammar");
+        assert!(lark.contains("start: (f_call)+ TEXT"), "required mode: {lark}");
+        // none -> suppressed entirely
+        let mut none = weather_tools_body();
+        none["tool_choice"] = serde_json::json!("none");
+        assert!(grammar_lark_for_request(&none).unwrap().is_none());
+        // raw prompt -> client-owned, never constrained
+        let mut raw = weather_tools_body();
+        raw["prompt"] = serde_json::json!("pre-rendered");
+        assert!(grammar_lark_for_request(&raw).unwrap().is_none());
+    }
+
+    #[test]
+    fn grammar_named_choice_filters_and_validates() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "get_weather"}});
+        let lark = grammar_lark_for_request(&body).unwrap().expect("named grammar");
+        assert!(lark.contains("<function=get_weather>"), "{lark}");
+        assert!(lark.contains("start: (f_call)+ TEXT"), "named forces a call: {lark}");
+        // a name that is not declared is a client error, honestly 400-mapped
+        body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "nonexistent"}});
+        let err = grammar_lark_for_request(&body).unwrap_err();
+        assert!(matches!(err, RenderPromptError::Template(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tool_choice_named_object_must_carry_a_function_name() {
+        let mut body = weather_tools_body();
+        body["tool_choice"] = serde_json::json!({"type": "function", "function": {}});
+        let err = render_segments(&body, "chatml").unwrap_err();
+        assert!(matches!(err, RenderPromptError::Template(_)), "{err:?}");
     }
 
     #[test]
@@ -8865,10 +9135,15 @@ mod t511_tests {
 
     #[test]
     fn raw_prompt_still_validates_tool_choice_honestly() {
+        // Client-owned rendering bypasses injection but never the honesty
+        // gate: without a grammar the mandatory-call semantics cannot be
+        // honored, so the capability enforcement still rejects — including
+        // for raw prompts.
         let mut body = weather_tools_body();
         body["prompt"] = serde_json::json!("pre-rendered");
         body["tool_choice"] = serde_json::json!("required");
-        let err = render_segments(&body, "chatml").unwrap_err();
+        render_segments(&body, "chatml").expect("raw prompts render syntactically");
+        let err = enforce_tool_choice_capability(&body, false).unwrap_err();
         assert!(matches!(err, RenderPromptError::ToolsUnsupported(_)), "{err:?}");
     }
 
