@@ -1,3 +1,4 @@
+pub mod api_anthropic;
 pub mod appdata;
 pub mod autotune;
 pub mod capreg;
