@@ -26,6 +26,48 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Configure an AI coding agent (claude-code, codex, opencode) to use
+    /// a running onyxine server. Dry-run by default: prints the target path
+    /// and the exact diff; --apply writes atomically with a one-time backup,
+    /// --uninstall removes only what connect wrote.
+    Connect {
+        /// Which client to configure
+        #[arg(value_enum)]
+        agent: ConnectAgent,
+        /// Server url (loopback by default; remote plaintext http requires --insecure-remote)
+        #[arg(long, default_value = "http://127.0.0.1:8489")]
+        url: String,
+        /// Api key the server requires (if auth is enabled); written into the client config
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Override the client config directory (default: agent-specific home location)
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// Actually write (default is dry-run preview)
+        #[arg(long)]
+        apply: bool,
+        /// Remove what connect previously wrote (never clobbers hand-edits)
+        #[arg(long)]
+        uninstall: bool,
+        /// Restore the pre-connect backup over the current config
+        #[arg(long)]
+        restore_backup: bool,
+        /// Also write the served model id as the client's default model
+        #[arg(long)]
+        set_default_model: bool,
+        /// Explicit model id (default: probed from the running server)
+        #[arg(long)]
+        model: Option<String>,
+        /// Provider id inside the client config
+        #[arg(long, default_value = "onyxine-local")]
+        provider_id: String,
+        /// Write even when the server context is below the agent hard floor
+        #[arg(long)]
+        force_low_ctx: bool,
+        /// Accept plaintext http to a non-loopback host
+        #[arg(long)]
+        insecure_remote: bool,
+    },
     /// Hidden crash-handler self-test
     #[command(hide = true)]
     CrashTest,
@@ -620,6 +662,309 @@ fn init_threads(threads: usize) {
         .build_global();
 }
 
+// ---- onyxine connect — CLI/IO layer -----------------------------------------
+//
+// Everything home-dir/network/filesystem lives here; src/connect.rs stays
+// pure. The flow function returns report lines instead of printing so the
+// integration tests can assert on the exact user-facing output.
+
+#[derive(Clone, Debug, clap::ValueEnum)]
+enum ConnectAgent {
+    ClaudeCode,
+    Codex,
+    Opencode,
+    Cline,
+}
+
+struct ConnectOpts {
+    agent: ConnectAgent,
+    url: String,
+    api_key: Option<String>,
+    config_dir: Option<PathBuf>,
+    apply: bool,
+    uninstall: bool,
+    restore_backup: bool,
+    set_default_model: bool,
+    model: Option<String>,
+    provider_id: String,
+    force_low_ctx: bool,
+    insecure_remote: bool,
+}
+
+struct ConnectProbe {
+    server_ctx: Option<usize>,
+    model_id: Option<String>,
+    reachable: bool,
+    auth_required: bool,
+}
+
+/// Probe the server for metadata. Failures are soft: connect must still be
+/// able to write a config for a server that is currently down.
+fn probe_server(openai_base: &str) -> ConnectProbe {
+    let url = format!("{openai_base}/models");
+    let resp = ureq::get(&url).timeout(std::time::Duration::from_secs(3)).call();
+    match resp {
+        Ok(r) => {
+            let body: serde_json::Value = match r.into_json() {
+                Ok(v) => v,
+                Err(_) => return ConnectProbe { server_ctx: None, model_id: None, reachable: true, auth_required: false },
+            };
+            let ctx = body.get("x_onyxine").and_then(|x| x.get("ctx")).and_then(|v| v.as_u64()).map(|v| v as usize);
+            let model_id = body.get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            ConnectProbe { server_ctx: ctx, model_id, reachable: true, auth_required: false }
+        }
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+            ConnectProbe { server_ctx: None, model_id: None, reachable: true, auth_required: true }
+        }
+        Err(_) => ConnectProbe { server_ctx: None, model_id: None, reachable: false, auth_required: false },
+    }
+}
+
+/// Atomic write: temp file in the SAME directory (same volume — a rename
+/// across volumes is a copy and loses atomicity), fsync, rename.
+fn atomic_write(path: &std::path::Path, content: &str) -> Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("path has no parent"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.th-tmp", path.file_name().unwrap_or_default().to_string_lossy()));
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| anyhow::anyhow!("create temp {}: {e}", tmp.display()))?;
+        f.write_all(content.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| anyhow::anyhow!("write temp {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("atomic rename over {}: {e}", path.display())
+    })?;
+    Ok(())
+}
+
+fn backup_path(target: &std::path::Path) -> PathBuf {
+    let mut p = target.as_os_str().to_os_string();
+    p.push(".th-bak");
+    PathBuf::from(p)
+}
+
+fn resolve_config_dir(opts: &ConnectOpts) -> Result<PathBuf> {
+    if let Some(d) = &opts.config_dir {
+        return Ok(d.clone());
+    }
+    // Agent-specific env overrides are honored BEFORE the default — a user
+    // who relocated their client config must never have files written into
+    // a stale default location.
+    let env_var = match opts.agent {
+        ConnectAgent::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
+        ConnectAgent::Codex => Some("CODEX_HOME"),
+        ConnectAgent::Opencode => None,
+        ConnectAgent::Cline => None,
+    };
+    if let Some(var) = env_var {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                return Ok(PathBuf::from(v));
+            }
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve home directory — pass --config-dir explicitly"))?;
+    let sub = match opts.agent {
+        ConnectAgent::ClaudeCode => ".claude",
+        ConnectAgent::Codex => ".codex",
+        ConnectAgent::Opencode => ".config/opencode",
+        ConnectAgent::Cline => unreachable!(),
+    };
+    Ok(home.join(sub))
+}
+
+fn connect_flow(opts: &ConnectOpts) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    if matches!(opts.agent, ConnectAgent::Cline) {
+        anyhow::bail!(
+            "cline is not supported yet: its settings live inside VS Code state whose format is not verified — only claude-code, codex and opencode are implemented. Tracked in the roadmap as a T5-15 follow-up."
+        );
+    }
+
+    // --- url policy ---
+    let class = onyxine::connect::classify_url(&opts.url)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    match class {
+        onyxine::connect::UrlClass::Loopback => {}
+        onyxine::connect::UrlClass::SecureRemote => {
+            out.push("warning: remote https url — prompts and keys leave this machine; local loopback is the design center".into());
+        }
+        onyxine::connect::UrlClass::InsecureRemote => {
+            if !opts.insecure_remote {
+                anyhow::bail!(
+                    "url '{}' is plaintext http to a non-loopback host — api keys and prompts would ride the network unencrypted. If you really mean this, pass --insecure-remote.",
+                    opts.url
+                );
+            }
+            out.push("WARNING: plaintext remote url accepted via --insecure-remote — keys and prompts are exposed on the network".into());
+        }
+    }
+
+    // --- probe (soft-fail) ---
+    let openai_base = onyxine::connect::openai_base_url(&opts.url);
+    let anthropic_base = onyxine::connect::anthropic_base_url(&opts.url);
+    let probe = probe_server(&openai_base);
+    if !probe.reachable {
+        out.push(format!("warning: server at {} is not reachable — writing the config anyway; verify the server is running before launching the agent", opts.url));
+    }
+    if probe.auth_required && opts.api_key.is_none() {
+        out.push("warning: the server requires auth (401/403 on /v1/models) but no --api-key was passed — the agent will be rejected until you re-run connect with --api-key".into());
+    }
+    let check = onyxine::connect::context_check(probe.server_ctx);
+    if check.hard_fail && !opts.force_low_ctx {
+        anyhow::bail!(check.message);
+    }
+    if check.holds_64k != Some(true) {
+        out.push(format!("context: {}", check.message));
+    }
+
+    // --- resolve target file ---
+    let config_dir = resolve_config_dir(opts)?;
+    let target = config_dir.join(match opts.agent {
+        ConnectAgent::ClaudeCode => "settings.json",
+        ConnectAgent::Codex => "config.toml",
+        ConnectAgent::Opencode => "opencode.json",
+        ConnectAgent::Cline => unreachable!(),
+    });
+    out.push(format!("target: {}", target.display()));
+
+    let model_id = opts.model.clone().or(probe.model_id.clone());
+    if matches!(opts.agent, ConnectAgent::Opencode) && model_id.is_none() {
+        anyhow::bail!(
+            "opencode needs an explicit model id in its provider config, but the server is unreachable and no --model was passed — start the server or pass --model <id>"
+        );
+    }
+
+    let current = match std::fs::read_to_string(&target) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => anyhow::bail!("read {}: {e}", target.display()),
+    };
+
+    // --- compute patch (pure) ---
+    let outcome = if matches!(opts.agent, ConnectAgent::ClaudeCode) {
+        let managed = onyxine::connect::ClaudeManaged {
+            base_url: anthropic_base.clone(),
+            auth_token: opts.api_key.clone(),
+            model: if opts.set_default_model { model_id.clone() } else { None },
+        };
+        match (opts.uninstall, &current) {
+            (true, Some(cur)) => onyxine::connect::unpatch_claude_settings(cur, &managed),
+            (true, None) => {
+                out.push("nothing to uninstall — settings.json does not exist".into());
+                return Ok(out);
+            }
+            (false, _) => onyxine::connect::patch_claude_settings(current.as_deref(), &managed),
+        }
+    } else if matches!(opts.agent, ConnectAgent::Codex) {
+        let managed = onyxine::connect::CodexManaged {
+            provider_id: opts.provider_id.clone(),
+            base_url: openai_base.clone(),
+            env_key_name: if opts.api_key.is_some() { Some("ONYXINE_API_KEY".into()) } else { None },
+        };
+        match (opts.uninstall, &current) {
+            (true, Some(cur)) => onyxine::connect::unpatch_codex_toml(cur),
+            (true, None) => {
+                out.push("nothing to uninstall — config.toml does not exist".into());
+                return Ok(out);
+            }
+            (false, _) => onyxine::connect::patch_codex_toml(current.as_deref(), &managed),
+        }
+    } else {
+        let managed = onyxine::connect::OpencodeManaged {
+            provider_id: opts.provider_id.clone(),
+            base_url: openai_base.clone(),
+            api_key: opts.api_key.clone(),
+            model_id: model_id.clone().unwrap_or_default(),
+        };
+        match (opts.uninstall, &current) {
+            (true, Some(cur)) => onyxine::connect::unpatch_opencode_json(cur, &managed),
+            (true, None) => {
+                out.push("nothing to uninstall — opencode.json does not exist".into());
+                return Ok(out);
+            }
+            (false, _) => onyxine::connect::patch_opencode_json(current.as_deref(), &managed),
+        }
+    }
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    for line in &outcome.diff {
+        out.push(line.clone());
+    }
+
+    // --- restore-backup is a separate flow ---
+    if opts.restore_backup {
+        let bak = backup_path(&target);
+        if !bak.exists() {
+            anyhow::bail!("no backup at {} — nothing to restore", bak.display());
+        }
+        if !opts.apply {
+            out.push(format!("dry-run: would restore {} over {}", bak.display(), target.display()));
+            out.push("re-run with --apply to write".into());
+            return Ok(out);
+        }
+        let content = std::fs::read_to_string(&bak)?;
+        atomic_write(&target, &content)?;
+        out.push(format!("restored backup {} -> {}", bak.display(), target.display()));
+        return Ok(out);
+    }
+
+    if outcome.noop {
+        out.push("nothing to change — configuration already matches".into());
+        return Ok(out);
+    }
+
+    if !opts.apply {
+        out.push("dry-run — no bytes written. re-run with --apply to write".into());
+        return Ok(out);
+    }
+
+    // --- apply: backup discipline then atomic write ---
+    if current.is_some() {
+        let bak = backup_path(&target);
+        if !bak.exists() {
+            std::fs::copy(&target, &bak)
+                .map_err(|e| anyhow::anyhow!("backup {}: {e} — refusing to write without a backup", bak.display()))?;
+            out.push(format!("backup: {} (pre-connect state, never overwritten)", bak.display()));
+        }
+    }
+    atomic_write(&target, &outcome.document)?;
+    out.push(format!("written: {}", target.display()));
+
+    // --- activation instructions ---
+    match opts.agent {
+        ConnectAgent::ClaudeCode => {
+            out.push("claude-code reads this file at startup — restart the client; model discovery is enabled via CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".into());
+        }
+        ConnectAgent::Codex => {
+            out.push(format!(
+                "activation: codex does not select custom providers automatically — add `model_provider = \"{}\"` to the TOP of config.toml (before the first table) or launch with `codex -c model_provider=\"{}\"`",
+                opts.provider_id, opts.provider_id
+            ));
+            if opts.api_key.is_some() {
+                out.push("auth: set the ONYXINE_API_KEY environment variable to the same key before launching codex (user scope, new shells only)".into());
+            }
+        }
+        ConnectAgent::Opencode => {
+            out.push("activation: select the onyxine provider/model inside opencode (`/models` — the provider appears as 'Onyxine (local)')".into());
+        }
+        ConnectAgent::Cline => unreachable!(),
+    }
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // Large pages are the single biggest free speedup on Windows expert-tier
@@ -638,6 +983,40 @@ fn main() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(1));
             unsafe { std::ptr::write_volatile(0x1usize as *mut u8, 42) };
             println!("crashtest: unexpectedly survived");
+            Ok(())
+        }
+        Cmd::Connect {
+            agent,
+            url,
+            api_key,
+            config_dir,
+            apply,
+            uninstall,
+            restore_backup,
+            set_default_model,
+            model,
+            provider_id,
+            force_low_ctx,
+            insecure_remote,
+        } => {
+            let opts = ConnectOpts {
+                agent,
+                url,
+                api_key,
+                config_dir,
+                apply,
+                uninstall,
+                restore_backup,
+                set_default_model,
+                model,
+                provider_id,
+                force_low_ctx,
+                insecure_remote,
+            };
+            let lines = connect_flow(&opts)?;
+            for line in lines {
+                println!("{line}");
+            }
             Ok(())
         }
         Cmd::Info { model, json } => info(&model, json),
@@ -11503,5 +11882,202 @@ mod t517_tests {
         assert!(json["error"].get("type").is_some(), "type field present: {json}");
         assert!(fx.turns.lock().unwrap().is_empty(), "never reached the driver");
     }
+
+    // ---- connect integration tests (tempdir-only, real IO) -----------------
+    use super::{atomic_write, connect_flow, resolve_config_dir, ConnectAgent, ConnectOpts};
+
+    fn connect_opts(dir: &std::path::Path, agent: ConnectAgent) -> ConnectOpts {
+        ConnectOpts {
+            agent,
+            url: "http://127.0.0.1:8489".into(),
+            api_key: None,
+            config_dir: Some(dir.to_path_buf()),
+            apply: false,
+            uninstall: false,
+            restore_backup: false,
+            set_default_model: false,
+            model: Some("test-model".into()),
+            provider_id: "onyxine-local".into(),
+            force_low_ctx: false,
+            insecure_remote: false,
+        }
+    }
+
+    #[test]
+    fn connect_claude_dry_run_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = connect_opts(dir.path(), ConnectAgent::ClaudeCode);
+        // server unreachable is fine — soft warning
+        opts.url = "http://127.0.0.1:9".into(); // discard port, guaranteed down
+        let lines = connect_flow(&opts).unwrap();
+        assert!(lines.iter().any(|l| l.contains("dry-run")), "{lines:?}");
+        assert!(!dir.path().join("settings.json").exists(), "dry-run must not write");
+    }
+
+    #[test]
+    fn connect_claude_apply_uninstall_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let foreign = "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"USER_KEY\": \"keep-me\"\n  }\n}\n";
+        std::fs::write(&target, foreign).unwrap();
+
+        let mut opts = connect_opts(dir.path(), ConnectAgent::ClaudeCode);
+        opts.url = "http://127.0.0.1:9".into();
+        opts.apply = true;
+        let lines = connect_flow(&opts).unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("written:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("backup:")), "{lines:?}");
+
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("ANTHROPIC_BASE_URL"));
+        assert!(written.contains("keep-me"), "foreign key survives");
+        assert!(written.contains("\"theme\""));
+        // url without /v1 for anthropic clients
+        assert!(written.contains("http://127.0.0.1:9\""), "no /v1 suffix: {written}");
+        // backup holds the exact pre-connect bytes
+        let bak = std::fs::read_to_string(dir.path().join("settings.json.th-bak")).unwrap();
+        assert_eq!(bak, foreign, "backup is byte-exact pre-connect state");
+
+        // idempotent re-apply
+        let lines = connect_flow(&opts).unwrap();
+        assert!(lines.iter().any(|l| l.contains("nothing to change")), "{lines:?}");
+        // backup NOT overwritten on re-apply
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings.json.th-bak")).unwrap(), foreign);
+
+        // uninstall restores original key tree
+        opts.uninstall = true;
+        let lines = connect_flow(&opts).unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("written:")), "{lines:?}");
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(foreign).unwrap();
+        assert_eq!(after, orig, "uninstall returns the original tree");
+    }
+
+    #[test]
+    fn connect_broken_json_refuses_no_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let broken = "{not valid json";
+        std::fs::write(&target, broken).unwrap();
+        let mut opts = connect_opts(dir.path(), ConnectAgent::ClaudeCode);
+        opts.url = "http://127.0.0.1:9".into();
+        opts.apply = true;
+        let err = connect_flow(&opts).unwrap_err();
+        assert!(format!("{err}").contains("not valid JSON"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), broken, "file byte-untouched");
+        assert!(!dir.path().join("settings.json.th-bak").exists(), "no backup on refusal");
+    }
+
+    #[test]
+    fn connect_insecure_remote_requires_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = connect_opts(dir.path(), ConnectAgent::ClaudeCode);
+        opts.url = "http://192.168.1.10:8489".into();
+        let err = connect_flow(&opts).unwrap_err();
+        assert!(format!("{err}").contains("--insecure-remote"), "{err}");
+        opts.insecure_remote = true;
+        assert!(connect_flow(&opts).is_ok());
+    }
+
+    #[test]
+    fn connect_codex_toml_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        let foreign = "# my codex config\nnotify = [\"python\"]\n";
+        std::fs::write(&target, foreign).unwrap();
+
+        let mut opts = connect_opts(dir.path(), ConnectAgent::Codex);
+        opts.url = "http://127.0.0.1:9".into();
+        opts.apply = true;
+        let lines = connect_flow(&opts).unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("written:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("model_provider")), "activation instructions printed: {lines:?}");
+
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("notify = [\"python\"]"), "foreign content survives");
+        assert!(written.contains("[model_providers.onyxine-local]"));
+        assert!(written.contains("wire_api = \"responses\""));
+        assert!(written.contains("http://127.0.0.1:9/v1"), "openai base carries /v1");
+        assert!(!written.contains("env_key"), "no env_key without api key");
+
+        // key passed -> env_key written, never the key itself
+        opts.api_key = Some("sk-test-key".into());
+        connect_flow(&opts).unwrap();
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("env_key = \"ONYXINE_API_KEY\""));
+        assert!(!written.contains("sk-test-key"), "raw key never in codex config");
+
+        // uninstall restores byte-exact foreign state
+        opts.uninstall = true;
+        connect_flow(&opts).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), foreign, "byte-exact restore after uninstall");
+    }
+
+    #[test]
+    fn connect_opencode_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = connect_opts(dir.path(), ConnectAgent::Opencode);
+        opts.url = "http://127.0.0.1:9".into();
+        opts.apply = true;
+        connect_flow(&opts).unwrap();
+        let written = std::fs::read_to_string(dir.path().join("opencode.json")).unwrap();
+        assert!(written.contains("@ai-sdk/openai-compatible"));
+        assert!(written.contains("http://127.0.0.1:9/v1"));
+        assert!(written.contains("test-model"));
+    }
+
+    #[test]
+    fn connect_cline_honest_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = connect_opts(dir.path(), ConnectAgent::Cline);
+        let err = connect_flow(&opts).unwrap_err();
+        assert!(format!("{err}").contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn connect_restore_backup_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let foreign = "{\"theme\": \"dark\"}\n";
+        std::fs::write(&target, foreign).unwrap();
+        let mut opts = connect_opts(dir.path(), ConnectAgent::ClaudeCode);
+        opts.url = "http://127.0.0.1:9".into();
+        opts.apply = true;
+        connect_flow(&opts).unwrap();
+        assert_ne!(std::fs::read_to_string(&target).unwrap(), foreign, "applied changed the file");
+        // restore
+        opts.restore_backup = true;
+        let lines = connect_flow(&opts).unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("restored backup")), "{lines:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), foreign, "byte-exact restore");
+    }
+
+    #[test]
+    fn connect_atomic_write_no_temp_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        atomic_write(&target, "hello").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        atomic_write(&target, "world").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "world");
+        let stray = std::fs::read_dir(dir.path()).unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("th-tmp"));
+        assert!(!stray, "no temp files left behind");
+    }
+
+    #[test]
+    fn connect_never_touches_real_home() {
+        // structural guarantee: ConnectOpts carries an explicit config_dir in
+        // every test above; the pure engine has no home resolution at all.
+        // this test pins the contract that resolution honors --config-dir
+        // before any env/default logic.
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = connect_opts(dir.path(), ConnectAgent::ClaudeCode);
+        opts.config_dir = Some(dir.path().join("custom"));
+        let resolved = resolve_config_dir(&opts).unwrap();
+        assert_eq!(resolved, dir.path().join("custom"));
+    }
+
 }
 
