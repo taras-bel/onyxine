@@ -4728,7 +4728,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         get(models_q4),
         post(q4_chat_completions),
         post(q4_completions),
-        Some(anthropic_v1_routes()),
+        Some(anthropic_v1_routes().merge(responses_v1_routes())),
     );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -5077,7 +5077,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         get(models_q4),
         post(q4_chat_completions),
         post(q4_completions),
-        Some(anthropic_v1_routes()),
+        Some(anthropic_v1_routes().merge(responses_v1_routes())),
     );
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -6456,6 +6456,142 @@ fn anthropic_v1_routes() -> axum::Router<Q4ServerState> {
     axum::Router::new()
         .route("/v1/messages", axum::routing::post(q4_anthropic_messages))
         .route("/v1/messages/count_tokens", axum::routing::post(q4_anthropic_count_tokens))
+}
+
+/// `/v1/responses` — OpenAI Responses API (Codex CLI and the modern OpenAI
+/// client surface). The endpoint is a wire translation over the identical
+/// job interface every other protocol surface uses: translate once, run the
+/// shared pipeline, shape the normalized events back.
+///
+/// Error shaping needs no adaptation layer here: the internal pipeline
+/// already speaks the OpenAI error envelope (`{"error": {message, type,
+/// code}}`), which IS the Responses error contract — so internal failures
+/// pass through verbatim instead of being re-wrapped.
+async fn q4_responses(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let headers = req.headers().clone();
+    let body = match openai_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    // T5-01 contract: never queue work onto a dead or loading driver —
+    // the honest answer is 503 before admission, not a stalled generation.
+    let phase = state.health.phase();
+    if !state.health.ready_now(&phase) {
+        return openai_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_not_ready",
+            "engine is not ready (loading or failed); poll /ready",
+        );
+    }
+    let stream_wanted = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    if stream_wanted {
+        // Honest gap marker until slice C lands the SSE event tree — a
+        // streaming request must never silently degrade to non-stream.
+        return openai_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "stream_not_implemented",
+            "stream=true is not wired on /v1/responses yet in this build",
+        );
+    }
+    let translated = match onyxine::api_responses::translate_request(&body) {
+        Ok(t) => t,
+        Err(e) => {
+            return openai_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_input",
+                &e.to_string(),
+            )
+        }
+    };
+    let p = match q4_prepare_chat(&state, &headers, &translated) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let model_id = p.model_id.clone();
+    let native_prefill = p.native_prefill.clone();
+    let tools_active = p.tools_active;
+    let submitted = match q4_submit(
+        &state,
+        p.segments,
+        p.params,
+        p.session_key,
+        p.rendered_by_gguf_jinja,
+        native_prefill.is_some(),
+        p.grammar_lark,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Q4Submitted { mut rx, permit, cancel_guard, plan, prompt_tokens: _ } = submitted;
+    let _permit = permit;
+    let _cancel_alive = &cancel_guard;
+    let mut text = String::new();
+    let mut gen_ids: Vec<u32> = Vec::new();
+    let mut usage = (0usize, 0usize, 0usize);
+    let mut finish = "stop";
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            StreamMsg::Text(c) => text.push_str(&c),
+            StreamMsg::TokenId(id) => gen_ids.push(id),
+            StreamMsg::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
+                usage = (prompt_tokens, completion_tokens, cached_tokens);
+            }
+            StreamMsg::Finish(f) => finish = f,
+            StreamMsg::Err(e) => {
+                return openai_error(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "generation_failed",
+                    &format!("generation failed: {e}"),
+                );
+            }
+            StreamMsg::End => break,
+            _ => {}
+        }
+    }
+    let (pt, ct, cached) = usage;
+    let normalized = if let Some(prefill) = &native_prefill {
+        let shaped = shape_qwen4_native_response(&gen_ids, prefill, &state.tok, &text, tools_active);
+        onyxine::api_responses::NormalizedResponse {
+            content: shaped.content.unwrap_or_default(),
+            reasoning: shaped.reasoning,
+            calls: shaped.calls.iter().map(|c| (c.name.clone(), c.arguments.clone())).collect(),
+            finish: finish.to_string(),
+            input_tokens: pt,
+            output_tokens: ct,
+            cached_tokens: cached,
+        }
+    } else {
+        let (content, calls) = shape_tool_call_message(&text, tools_active);
+        onyxine::api_responses::NormalizedResponse {
+            content: content.unwrap_or_default(),
+            reasoning: None,
+            calls: calls.iter().map(|c| (c.name.clone(), c.arguments.clone())).collect(),
+            finish: finish.to_string(),
+            input_tokens: pt,
+            output_tokens: ct,
+            cached_tokens: cached,
+        }
+    };
+    let mut resp = axum::Json(onyxine::api_responses::shape_response(&normalized, &model_id)).into_response();
+    if let Some(p) = plan {
+        q4_insert_cache_headers(&mut resp, p);
+    }
+    resp
+}
+
+fn responses_v1_routes() -> axum::Router<Q4ServerState> {
+    axum::Router::new()
+        .route("/v1/responses", axum::routing::post(q4_responses))
 }
 
 async fn q4_completions(
@@ -10254,7 +10390,7 @@ mod t514_tests {
         Tokenizer::from_gguf(&gg).unwrap()
     }
 
-    fn anthropic_script_ids(tok: &onyxine::tokenizer::Tokenizer, text: &str) -> Vec<u32> {
+    pub(super) fn anthropic_script_ids(tok: &onyxine::tokenizer::Tokenizer, text: &str) -> Vec<u32> {
         tok.encode_specials(text)
     }
 
@@ -10296,14 +10432,14 @@ mod t514_tests {
         });
     }
 
-    struct AnthropicFixture {
-        app: axum::Router,
-        tok: onyxine::tokenizer::Tokenizer,
-        turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>>,
-        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub(super) struct AnthropicFixture {
+        pub(super) app: axum::Router,
+        pub(super) tok: onyxine::tokenizer::Tokenizer,
+        pub(super) turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>>,
+        pub(super) prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    fn anthropic_fixture() -> AnthropicFixture {
+    pub(super) fn anthropic_fixture() -> AnthropicFixture {
         // Tokenizer is not Clone; the fixture is bytes-cheap, so driver,
         // server and test-side scripting each load their own instance.
         let tok = anthropic_fixture_tokenizer();
@@ -10335,7 +10471,7 @@ mod t514_tests {
             get(models_q4),
             post(q4_chat_completions),
             post(q4_completions),
-            Some(anthropic_v1_routes()),
+            Some(anthropic_v1_routes().merge(responses_v1_routes())),
         );
         AnthropicFixture { app, tok, turns, prompts }
     }
@@ -10344,7 +10480,7 @@ mod t514_tests {
         anthropic_post_to("/v1/messages", body)
     }
 
-    fn anthropic_post_to(uri: &str, body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+    pub(super) fn anthropic_post_to(uri: &str, body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
         axum::http::Request::builder()
             .method("POST")
             .uri(uri)
@@ -10354,7 +10490,7 @@ mod t514_tests {
             .unwrap()
     }
 
-    async fn anthropic_roundtrip(
+    pub(super) async fn anthropic_roundtrip(
         app: axum::Router,
         req: axum::http::Request<axum::body::Body>,
     ) -> (axum::http::StatusCode, serde_json::Value) {
@@ -10720,7 +10856,7 @@ mod t514_tests {
     }
 
 
-    fn anthropic_fixture_with_key(key: &str) -> AnthropicFixture {
+    pub(super) fn anthropic_fixture_with_key(key: &str) -> AnthropicFixture {
         let tok = anthropic_fixture_tokenizer();
         let (job_tx, job_rx) = std::sync::mpsc::channel();
         let turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>> =
@@ -10752,7 +10888,7 @@ mod t514_tests {
             get(models_q4),
             post(q4_chat_completions),
             post(q4_completions),
-            Some(anthropic_v1_routes()),
+            Some(anthropic_v1_routes().merge(responses_v1_routes())),
         );
         AnthropicFixture { app, tok, turns, prompts }
     }
@@ -10850,7 +10986,7 @@ mod t514_tests {
             get(models_q4),
             post(q4_chat_completions),
             post(q4_completions),
-            Some(anthropic_v1_routes()),
+            Some(anthropic_v1_routes().merge(responses_v1_routes())),
         );
         let _ = tok;
         let (status, json) = anthropic_roundtrip(app, anthropic_post(minimal_msg_body())).await;
@@ -10904,4 +11040,205 @@ mod t514_tests {
         assert!(json["input_tokens"].as_u64().unwrap() > 0);
     }
 
+}
+
+
+// ---- T5-17 responses contract tests ---------------------------------------
+// Same fake-driver harness as the Anthropic suite: the HTTP surface, auth,
+// translation, admission and shaping all run for real; only the engine is
+// scripted. The fixture helpers are reused across suites deliberately.
+#[cfg(test)]
+mod t517_tests {
+    use super::t514_tests::{
+        anthropic_fixture, anthropic_fixture_with_key, anthropic_post_to, anthropic_roundtrip,
+        anthropic_script_ids,
+    };
+
+    fn responses_post(body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        anthropic_post_to("/v1/responses", body)
+    }
+
+    #[tokio::test]
+    async fn responses_simple_text_contract() {
+        let fx = anthropic_fixture();
+        let ids = anthropic_script_ids(&fx.tok, "hello there<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            // reasoning effort none -> thinking off; otherwise an unterminated
+            // think block would correctly swallow the whole script as reasoning
+            "reasoning": {"effort": "none"},
+            "input": "say hi"
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert!(json["id"].as_str().unwrap().starts_with("resp_"), "{json}");
+        assert_eq!(json["object"], "response");
+        assert_eq!(json["status"], "completed");
+        let output = json["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1, "{output:?}");
+        assert_eq!(output[0]["type"], "message");
+        assert!(output[0]["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(output[0]["role"], "assistant");
+        assert_eq!(output[0]["status"], "completed");
+        assert_eq!(output[0]["content"][0]["type"], "output_text");
+        assert_eq!(output[0]["content"][0]["text"], "hello there");
+        assert_eq!(output[0]["content"][0]["annotations"], serde_json::json!([]));
+        // usage details objects are SDK-required, not optional decoration
+        assert!(json["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert!(json["usage"]["output_tokens"].as_u64().unwrap() > 0);
+        assert!(json["usage"]["input_tokens_details"]["cached_tokens"].is_number(), "{json}");
+        assert!(json["usage"]["output_tokens_details"]["reasoning_tokens"].is_number(), "{json}");
+        assert_eq!(
+            json["usage"]["total_tokens"].as_u64().unwrap(),
+            json["usage"]["input_tokens"].as_u64().unwrap() + json["usage"]["output_tokens"].as_u64().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_tool_call_contract() {
+        let fx = anthropic_fixture();
+        let script = "<tool_call>\n<function=get_weather>\n<parameter=city>\nparis\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        let ids = anthropic_script_ids(&fx.tok, script);
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            "reasoning": {"effort": "none"},
+            "input": "weather?",
+            "tools": [{
+                "type": "function",
+                "name": "get_weather",
+                "description": "weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let output = json["output"].as_array().unwrap();
+        let fc = output.iter().find(|b| b["type"] == "function_call")
+            .unwrap_or_else(|| panic!("no function_call item in {output:?}"));
+        assert!(fc["id"].as_str().unwrap().starts_with("fc_"));
+        assert!(fc["call_id"].as_str().unwrap().starts_with("call_"), "call_id carries the prefix clients echo back");
+        assert_eq!(fc["name"], "get_weather");
+        // arguments are a JSON STRING on the Responses wire — parse and compare
+        let args: serde_json::Value = serde_json::from_str(fc["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "paris");
+        // the flat tool definition must survive translation into the nested internal shape
+        let prompt = fx.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("get_weather"), "tool made it into the rendered prompt: {prompt}");
+    }
+
+    #[tokio::test]
+    async fn responses_reasoning_item_carries_summary() {
+        let fx = anthropic_fixture();
+        let ids = anthropic_script_ids(&fx.tok, "deep thought</think>the answer<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            "input": "think"
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let output = json["output"].as_array().unwrap();
+        assert_eq!(output[0]["type"], "reasoning", "{output:?}");
+        assert!(output[0]["id"].as_str().unwrap().starts_with("rs_"));
+        assert_eq!(output[0]["summary"][0]["type"], "summary_text");
+        assert_eq!(output[0]["summary"][0]["text"], "deep thought");
+        assert_eq!(output[1]["type"], "message");
+        assert_eq!(output[1]["content"][0]["text"], "the answer");
+    }
+
+    #[tokio::test]
+    async fn responses_input_items_roundtrip_renders_history() {
+        let fx = anthropic_fixture();
+        let ids = anthropic_script_ids(&fx.tok, "the answer is 4<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            "instructions": "be terse",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "what is 2 plus 2?"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "calculating"}]},
+                {"type": "function_call", "call_id": "call_abc", "name": "calc", "arguments": "{\"expr\":\"2+2\"}"},
+                {"type": "function_call_output", "call_id": "call_abc", "output": "4"},
+                {"type": "message", "role": "user", "content": "so?"}
+            ]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        // The prompt capture is the roundtrip evidence: every history item
+        // must reach the model's context in the dialect markup — translation
+        // that drops any piece is caught here.
+        let prompt = fx.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("be terse"), "instructions rendered: {prompt}");
+        assert!(prompt.contains("what is 2 plus 2?"), "user turn rendered: {prompt}");
+        assert!(prompt.contains("calculating"), "assistant turn rendered: {prompt}");
+        assert!(prompt.contains("calc"), "function_call name rendered: {prompt}");
+        assert!(prompt.contains("2+2"), "function_call arguments rendered: {prompt}");
+        assert!(prompt.contains('4'), "function_call_output rendered: {prompt}");
+    }
+
+    #[tokio::test]
+    async fn responses_stateful_and_media_inputs_reject_honestly() {
+        let fx = anthropic_fixture();
+        // previous_response_id — stateless engine, honest 400 with guidance
+        let body = serde_json::json!({
+            "model": "fake-qwen4", "input": "hi", "previous_response_id": "resp_xyz"
+        });
+        let (status, json) = anthropic_roundtrip(fx.app.clone(), responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("full input history"), "{json}");
+
+        // input_image — never silently dropped
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "what is this?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,xx"}
+            ]}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app.clone(), responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("input_image"), "{json}");
+
+        // hosted built-in tools cannot execute locally
+        let body = serde_json::json!({
+            "model": "fake-qwen4", "input": "hi",
+            "tools": [{"type": "web_search"}]
+        });
+        let (status, json) = anthropic_roundtrip(fx.app.clone(), responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("web_search"), "{json}");
+
+        // crucially: none of the above consumed a scripted turn — rejection
+        // happened before admission, not after a fake generation
+        assert!(fx.turns.lock().unwrap().is_empty(), "rejected requests must never reach the driver");
+    }
+
+    #[tokio::test]
+    async fn responses_auth_required() {
+        let fx = anthropic_fixture_with_key("secret-test");
+        let body = serde_json::json!({"model": "fake-qwen4", "input": "hi", "max_output_tokens": 5});
+        // no auth header at all -> 401: the /v1 umbrella covers /v1/responses
+        let req = responses_post(body);
+        use tower::ServiceExt;
+        let resp = fx.app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_rejects_honestly_until_slice_c() {
+        // TEMPORARY contract marker: stream=true must never silently degrade
+        // to a non-stream response. Slice C replaces this with the real SSE
+        // event tree; until then the honest answer is a named rejection.
+        let fx = anthropic_fixture();
+        let body = serde_json::json!({"model": "fake-qwen4", "input": "hi", "stream": true});
+        let (status, json) = anthropic_roundtrip(fx.app, responses_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("stream"), "{json}");
+    }
 }
