@@ -3762,11 +3762,18 @@ async fn api_key_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    // Anthropic clients (Claude Code included) authenticate with x-api-key
+    // rather than the bearer header; both carry the same operator secret.
     let offered = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "));
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .or_else(|| {
+            req.headers()
+                .get("x-api-key")
+                .and_then(|h| h.to_str().ok())
+        });
     // Constant-time-ish comparison: lengths differ early in practice, but
     // the byte loop never short-circuits on content position.
     let matches = match offered {
@@ -3785,13 +3792,22 @@ async fn api_key_guard(
     if matches {
         Ok(next.run(req).await)
     } else {
-        Err((
-            axum::http::StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({
+        // The guard is shared across wire formats; the rejection shape
+        // follows the route's API family so strict SDK parsers on either
+        // side read a document they understand.
+        let anthropic = req.uri().path().starts_with("/v1/messages");
+        let body = if anthropic {
+            serde_json::json!({
+                "type": "error",
+                "error": {"type": "authentication_error", "message": "missing or invalid api key"}
+            })
+        } else {
+            serde_json::json!({
                 "error": {"type": "authentication_error", "code": "invalid_api_key",
                           "message": "missing or invalid bearer key"}
-            })),
-        ))
+            })
+        };
+        Err((axum::http::StatusCode::UNAUTHORIZED, axum::Json(body)))
     }
 }
 
@@ -6167,6 +6183,34 @@ fn render_error_brief(err: &RenderPromptError) -> String {
     }
 }
 
+
+/// Re-shape an internal OpenAI-formatted error response into the Anthropic
+/// wire contract, preserving the status code, the Retry-After header (429
+/// clients backoff on it) and the specific message buried in the body.
+async fn reshape_error_as_anthropic(resp: axum::response::Response) -> axum::response::Response {
+    let status = resp.status();
+    let retry_after = resp.headers().get("retry-after").cloned();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let message = parsed["error"]["message"]
+        .as_str()
+        .or_else(|| parsed["message"].as_str())
+        .unwrap_or("request failed")
+        .to_string();
+    let error_type = match status.as_u16() {
+        429 => "rate_limit_error",
+        503 | 529 => "overloaded_error",
+        401 => "authentication_error",
+        s if s >= 500 => "api_error",
+        _ => "invalid_request_error",
+    };
+    let mut out = anthropic_error_response(status, error_type, &message);
+    if let Some(ra) = retry_after {
+        out.headers_mut().insert("retry-after", ra);
+    }
+    out
+}
+
 async fn q4_anthropic_messages(
     axum::extract::State(state): axum::extract::State<Q4ServerState>,
     req: axum::extract::Request,
@@ -6194,7 +6238,7 @@ async fn q4_anthropic_messages(
     let stream_wanted = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let p = match q4_prepare_chat(&state, &headers, &translated) {
         Ok(p) => p,
-        Err(_) => return anthropic_invalid("request failed validation against the engine contract"),
+        Err(resp) => return reshape_error_as_anthropic(resp).await,
     };
     let model_id = p.model_id.clone();
     let native_prefill = p.native_prefill.clone();
@@ -6211,13 +6255,7 @@ async fn q4_anthropic_messages(
     .await
     {
         Ok(s) => s,
-        Err(_) => {
-            return anthropic_error_response(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                "generation could not be admitted or the driver is down",
-            )
-        }
+        Err(resp) => return reshape_error_as_anthropic(resp).await,
     };
     let Q4Submitted { mut rx, permit, cancel_guard, plan, prompt_tokens } = submitted;
     if stream_wanted {
@@ -10585,6 +10623,173 @@ mod t514_tests {
         // the exact shape the qwen4 renderer emits for tool_calls history
         assert!(prompt.contains("<tool_call>"), "call markup missing from roundtrip prompt: {prompt}");
         assert!(prompt.contains("<parameter=city>"), "call arguments missing from roundtrip prompt: {prompt}");
+    }
+
+
+    fn anthropic_fixture_with_key(key: &str) -> AnthropicFixture {
+        let tok = anthropic_fixture_tokenizer();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_fake_q4_driver(job_rx, anthropic_fixture_tokenizer(), turns.clone(), prompts.clone());
+        let health = ServerHealth::new();
+        health.set_phase(EnginePhase::Ready);
+        let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+            tok: anthropic_fixture_tokenizer(),
+            bos: Some(1),
+            template: "qwen4".to_string(),
+            gguf_template: None,
+            job_tx,
+            model_id: "fake-qwen4".into(),
+            health,
+            limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+            continue_on_disconnect: false,
+            q4_sessioned: true,
+        });
+        let mut sec = ServeSecurity::default();
+        sec.api_key = Some(key.to_string());
+        let app = secured_app(
+            state,
+            "127.0.0.1",
+            &sec,
+            get(live_q4),
+            get(ready_q4),
+            get(models_q4),
+            post(q4_chat_completions),
+            post(q4_completions),
+            Some(anthropic_v1_routes()),
+        );
+        AnthropicFixture { app, tok, turns, prompts }
+    }
+
+    fn anthropic_post_auth(body: serde_json::Value, headers: &[(&str, &str)]) -> axum::http::Request<axum::body::Body> {
+        let mut b = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(axum::body::Body::from(body.to_string())).unwrap()
+    }
+
+    fn minimal_msg_body() -> serde_json::Value {
+        serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    }
+
+    #[tokio::test]
+    async fn anthropic_auth_accepts_x_api_key_and_bearer() {
+        let fx = anthropic_fixture_with_key("secret-test");
+        // x-api-key — the anthropic client convention
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, "ok<|im_end|>"));
+        let (status, json) = anthropic_roundtrip(
+            fx.app.clone(),
+            anthropic_post_auth(minimal_msg_body(), &[("x-api-key", "secret-test")]),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "x-api-key must authenticate: {json}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_auth_accepts_bearer() {
+        let fx = anthropic_fixture_with_key("secret-test");
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(&fx.tok, "ok<|im_end|>"));
+        let (status, json) = anthropic_roundtrip(
+            fx.app,
+            anthropic_post_auth(minimal_msg_body(), &[("authorization", "Bearer secret-test")]),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "bearer must still authenticate: {json}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_auth_rejection_uses_anthropic_shape() {
+        let fx = anthropic_fixture_with_key("secret-test");
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post_auth(minimal_msg_body(), &[("x-api-key", "wrong")])).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(json["type"], "error", "anthropic-route 401 must use the anthropic error document: {json}");
+        assert_eq!(json["error"]["type"], "authentication_error");
+    }
+
+    #[tokio::test]
+    async fn anthropic_auth_missing_key_rejected() {
+        let fx = anthropic_fixture_with_key("secret-test");
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(minimal_msg_body())).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{json}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_readiness_gate_503_when_not_ready() {
+        // build a fixture whose engine never went ready
+        let tok = anthropic_fixture_tokenizer();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_fake_q4_driver(job_rx, anthropic_fixture_tokenizer(), turns.clone(), prompts);
+        let health = ServerHealth::new();
+        // phase deliberately NOT set to ready — the default is loading
+        let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+            tok: anthropic_fixture_tokenizer(),
+            bos: Some(1),
+            template: "qwen4".to_string(),
+            gguf_template: None,
+            job_tx,
+            model_id: "fake-qwen4".into(),
+            health,
+            limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+            continue_on_disconnect: false,
+            q4_sessioned: true,
+        });
+        let app = secured_app(
+            state,
+            "127.0.0.1",
+            &ServeSecurity::default(),
+            get(live_q4),
+            get(ready_q4),
+            get(models_q4),
+            post(q4_chat_completions),
+            post(q4_completions),
+            Some(anthropic_v1_routes()),
+        );
+        let _ = tok;
+        let (status, json) = anthropic_roundtrip(app, anthropic_post(minimal_msg_body())).await;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["error"]["type"], "overloaded_error", "{json}");
+        // and crucially: nothing was queued onto the unready driver
+        assert!(turns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_choice_any_maps_to_required_grammar_path() {
+        // `any` must reach the engine as required — the strict grammar then
+        // forces a call even against a reluctant distribution. The fixture
+        // cannot prove constraining (no real model), but it CAN prove the
+        // translation wired through: the request validates and runs, and
+        // the prompt carries the tool declarations the constraint derives
+        // from.
+        let fx = anthropic_fixture();
+        fx.turns.lock().unwrap().push_back(anthropic_script_ids(
+            &fx.tok,
+            "<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>",
+        ));
+        let body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_tokens": 30,
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": {"type": "any"}
+        });
+        let (status, json) = anthropic_roundtrip(fx.app, anthropic_post(body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let prompts = fx.prompts.lock().unwrap();
+        assert!(prompts[0].contains("\"f\"") || prompts[0].contains("function=f") || prompts[0].contains(">f<"), "tool declaration renders: {}", prompts[0]);
     }
 
 }
