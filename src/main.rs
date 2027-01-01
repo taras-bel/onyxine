@@ -6489,16 +6489,6 @@ async fn q4_responses(
         );
     }
     let stream_wanted = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    if stream_wanted {
-        // Honest gap marker until slice C lands the SSE event tree — a
-        // streaming request must never silently degrade to non-stream.
-        return openai_error(
-            axum::http::StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "stream_not_implemented",
-            "stream=true is not wired on /v1/responses yet in this build",
-        );
-    }
     let translated = match onyxine::api_responses::translate_request(&body) {
         Ok(t) => t,
         Err(e) => {
@@ -6531,7 +6521,68 @@ async fn q4_responses(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let Q4Submitted { mut rx, permit, cancel_guard, plan, prompt_tokens: _ } = submitted;
+    let Q4Submitted { mut rx, permit, cancel_guard, plan, prompt_tokens } = submitted;
+    if stream_wanted {
+        use axum::response::IntoResponse;
+        // Same normalized-event transform the non-stream consumption uses —
+        // the Responses serializer never sees protocol markup.
+        let rx = if let Some(prefill) = native_prefill.clone() {
+            spawn_qwen4_native_stream_transform(rx, prefill, state.clone(), tools_active)
+        } else {
+            spawn_tool_stream_transform(rx, tools_active)
+        };
+        // Forwarder-task idiom: one input event yields several SSE frames,
+        // and the guards move into the task so client disconnect cancels the
+        // generation exactly like the other protocol surfaces.
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<Result<axum::response::sse::Event, std::convert::Infallible>>(128);
+        let mut shaper = onyxine::api_responses::ResponsesSseShaper::new(&model_id, prompt_tokens);
+        tokio::spawn(async move {
+            let _permit_alive = permit;
+            let _cancel_alive = cancel_guard;
+            let mut rx = rx;
+            while let Some(msg) = rx.recv().await {
+                let input = match msg {
+                    StreamMsg::TokenId(_) => None,
+                    StreamMsg::Text(t) => Some(onyxine::api_responses::ResponsesIn::Text(t)),
+                    StreamMsg::Reasoning(t) => Some(onyxine::api_responses::ResponsesIn::Reasoning(t)),
+                    StreamMsg::ToolCallStart { name, .. } => {
+                        Some(onyxine::api_responses::ResponsesIn::ToolStart { name })
+                    }
+                    StreamMsg::ToolCallArgs { args, .. } => {
+                        Some(onyxine::api_responses::ResponsesIn::ToolArgs(args))
+                    }
+                    StreamMsg::Finish(f) => Some(onyxine::api_responses::ResponsesIn::Finish(f.to_string())),
+                    StreamMsg::Usage { completion_tokens, .. } => {
+                        Some(onyxine::api_responses::ResponsesIn::Usage { output_tokens: completion_tokens })
+                    }
+                    StreamMsg::Err(e) => Some(onyxine::api_responses::ResponsesIn::Error(e)),
+                    StreamMsg::End => Some(onyxine::api_responses::ResponsesIn::End),
+                };
+                let Some(ev) = input else { continue };
+                for (name, json) in shaper.feed(ev) {
+                    let frame = axum::response::sse::Event::default().event(name).data(json.to_string());
+                    if frame_tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(frame_rx);
+        // axum keep-alive emits SSE comments (`: keep-alive`), which the
+        // openai SDK decoder explicitly skips per the SSE spec — no custom
+        // ping event type exists in the Responses API.
+        let mut resp = axum::response::sse::Sse::new(stream)
+            .keep_alive(
+                axum::response::sse::KeepAlive::new()
+                    .interval(std::time::Duration::from_secs(10))
+                    .text("keep-alive"),
+            )
+            .into_response();
+        if let Some(p) = plan {
+            q4_insert_cache_headers(&mut resp, p);
+        }
+        return resp;
+    }
     let _permit = permit;
     let _cancel_alive = &cancel_guard;
     let mut text = String::new();
@@ -10673,7 +10724,7 @@ mod t514_tests {
 
     /// Parse an SSE wire body into (event, json) frames. The keep-alive
     /// comment lines axum interleaves are skipped — they carry no event.
-    fn parse_sse(body: &str) -> Vec<(String, serde_json::Value)> {
+    pub(super) fn parse_sse(body: &str) -> Vec<(String, serde_json::Value)> {
         let mut frames = Vec::new();
         let mut event = String::new();
         let mut data = String::new();
@@ -10694,7 +10745,7 @@ mod t514_tests {
         frames
     }
 
-    async fn anthropic_sse_roundtrip(
+    pub(super) async fn anthropic_sse_roundtrip(
         app: axum::Router,
         body: serde_json::Value,
     ) -> (axum::http::StatusCode, Vec<(String, serde_json::Value)>, String) {
@@ -11230,15 +11281,158 @@ mod t517_tests {
         assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
     }
 
+    fn stream_request(extra: serde_json::Value) -> serde_json::Value {
+        let mut b = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            "stream": true,
+            "input": "hi"
+        });
+        if let (Some(dst), Some(src)) = (b.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        b
+    }
+
+    async fn responses_sse_roundtrip(
+        app: axum::Router,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, Vec<(String, serde_json::Value)>, String) {
+        use tower::ServiceExt;
+        let resp = app.oneshot(responses_post(body)).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let frames = super::t514_tests::parse_sse(&raw);
+        (status, frames, raw)
+    }
+
+    fn frame_types(frames: &[(String, serde_json::Value)]) -> Vec<&str> {
+        frames.iter().map(|(_, v)| v["type"].as_str().unwrap_or("?")).collect()
+    }
+
+    /// Golden-frame capture for the offline SDK validation step: when
+    /// ONYXINE_DUMP_SSE_DIR is set, each streaming test writes its raw SSE
+    /// body there. The Python validation step then parses every frame with
+    /// the real pydantic models from the openai package — the wire contract
+    /// is checked by the client's own types, not by our reading of them.
+    fn maybe_dump_sse(name: &str, raw: &str) {
+        if let Ok(dir) = std::env::var("ONYXINE_DUMP_SSE_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.sse"));
+            std::fs::write(&path, raw).unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn responses_stream_rejects_honestly_until_slice_c() {
-        // TEMPORARY contract marker: stream=true must never silently degrade
-        // to a non-stream response. Slice C replaces this with the real SSE
-        // event tree; until then the honest answer is a named rejection.
+    async fn responses_stream_text_exact_frame_order() {
         let fx = anthropic_fixture();
-        let body = serde_json::json!({"model": "fake-qwen4", "input": "hi", "stream": true});
-        let (status, json) = anthropic_roundtrip(fx.app, responses_post(body)).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
-        assert!(json["error"]["message"].as_str().unwrap().contains("stream"), "{json}");
+        let ids = anthropic_script_ids(&fx.tok, "hello<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let (status, frames, raw) = responses_sse_roundtrip(
+            fx.app,
+            stream_request(serde_json::json!({"reasoning": {"effort": "none"}})),
+        ).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{raw}");
+        let t = frame_types(&frames);
+        assert_eq!(t[0], "response.created", "{t:?}");
+        assert_eq!(t[1], "response.in_progress", "{t:?}");
+        assert_eq!(t.last().unwrap(), &"response.completed", "{t:?}");
+        // lifecycle containment: item opens before parts, closes before terminal
+        let pos = |name: &str| t.iter().position(|x| x == &name).unwrap();
+        assert!(pos("response.output_item.added") < pos("response.content_part.added"));
+        assert!(pos("response.content_part.added") < pos("response.output_text.delta"));
+        assert!(pos("response.output_text.delta") < pos("response.output_text.done"));
+        assert!(pos("response.output_text.done") < pos("response.content_part.done"));
+        assert!(pos("response.content_part.done") < pos("response.output_item.done"));
+        assert!(pos("response.output_item.done") < pos("response.completed"));
+        // sequence_number monotonic across the wire
+        for (i, (_, v)) in frames.iter().enumerate() {
+            assert_eq!(v["sequence_number"].as_u64().unwrap(), i as u64, "frame {i}: {raw}");
+        }
+        // deltas aggregate to the final text
+        let deltas: String = frames.iter()
+            .filter(|(_, v)| v["type"] == "response.output_text.delta")
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(deltas, "hello");
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        assert_eq!(completed.1["response"]["output"][0]["content"][0]["text"], "hello");
+        assert!(completed.1["response"]["usage"]["input_tokens_details"]["cached_tokens"].is_number());
+        // event names on the SSE line match the embedded type — strict clients key on both
+        for (name, v) in &frames {
+            assert_eq!(name, v["type"].as_str().unwrap(), "event line must carry the exact type literal");
+        }
+        maybe_dump_sse("text_stream", &raw);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_tool_call_frames() {
+        let fx = anthropic_fixture();
+        let script = "<tool_call>\n<function=get_weather>\n<parameter=city>\nparis\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        let ids = anthropic_script_ids(&fx.tok, script);
+        fx.turns.lock().unwrap().push_back(ids);
+        let (status, frames, raw) = responses_sse_roundtrip(
+            fx.app,
+            stream_request(serde_json::json!({
+                "reasoning": {"effort": "none"},
+                "tools": [{
+                    "type": "function", "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }]
+            })),
+        ).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{raw}");
+        let t = frame_types(&frames);
+        assert!(t.contains(&"response.function_call_arguments.delta"), "{t:?}");
+        assert!(t.contains(&"response.function_call_arguments.done"), "{t:?}");
+        // args deltas concatenate into valid JSON with the right value
+        let args: String = frames.iter()
+            .filter(|(_, v)| v["type"] == "response.function_call_arguments.delta")
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        let parsed: serde_json::Value = serde_json::from_str(&args)
+            .unwrap_or_else(|_| panic!("aggregated arguments must be valid JSON: {args}"));
+        assert_eq!(parsed["city"], "paris");
+        // done frame arguments equal the aggregation
+        let done = frames.iter().find(|(_, v)| v["type"] == "response.function_call_arguments.done").unwrap();
+        assert_eq!(done.1["arguments"].as_str().unwrap(), args);
+        // final output item carries call_id with the call_ prefix
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        let fc = &completed.1["response"]["output"][0];
+        assert_eq!(fc["type"], "function_call");
+        assert!(fc["call_id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(fc["name"], "get_weather");
+        maybe_dump_sse("tool_call_stream", &raw);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_reasoning_lifecycle() {
+        let fx = anthropic_fixture();
+        let ids = anthropic_script_ids(&fx.tok, "deep thought</think>the answer<|im_end|>");
+        fx.turns.lock().unwrap().push_back(ids);
+        let (status, frames, raw) = responses_sse_roundtrip(fx.app, stream_request(serde_json::json!({}))).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{raw}");
+        let t = frame_types(&frames);
+        assert!(t.contains(&"response.reasoning_summary_part.added"), "{t:?}");
+        assert!(t.contains(&"response.reasoning_summary_text.delta"), "{t:?}");
+        assert!(t.contains(&"response.reasoning_summary_text.done"), "{t:?}");
+        // reasoning closes before the message text starts
+        let pos = |name: &str| t.iter().position(|x| x == &name).unwrap();
+        assert!(pos("response.reasoning_summary_part.done") < pos("response.output_text.delta"));
+        // summary text aggregates to the reasoning
+        let rd: String = frames.iter()
+            .filter(|(_, v)| v["type"] == "response.reasoning_summary_text.delta")
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(rd, "deep thought");
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        let out = completed.1["response"]["output"].as_array().unwrap();
+        assert_eq!(out[0]["type"], "reasoning");
+        assert_eq!(out[0]["summary"][0]["text"], "deep thought");
+        assert_eq!(out[1]["content"][0]["text"], "the answer");
+        maybe_dump_sse("reasoning_stream", &raw);
     }
 }
+

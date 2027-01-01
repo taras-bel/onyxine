@@ -447,6 +447,369 @@ pub fn shape_response(resp: &NormalizedResponse, model: &str) -> Value {
     out
 }
 
+// ---- SSE streaming shaper --------------------------------------------------
+
+/// Protocol-neutral input events for the Responses SSE shaper — same
+/// vocabulary the Anthropic shaper consumes, because both sit on the
+/// identical normalized stream.
+#[derive(Debug)]
+pub enum ResponsesIn {
+    Text(String),
+    Reasoning(String),
+    ToolStart { name: String },
+    ToolArgs(String),
+    Finish(String),
+    Usage { output_tokens: usize },
+    Error(String),
+    End,
+}
+
+/// Which output item currently receives deltas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ItemKind {
+    Reasoning,
+    Message,
+    FunctionCall,
+}
+
+/// State of the item currently open. Closing renders the final item JSON
+/// once and moves it into `closed_items`, so interleaved sequences
+/// (text → call → text) keep every piece in emission order.
+enum OpenItem {
+    Reasoning { id: String, text: String },
+    Message { id: String, text: String },
+    FunctionCall { item_id: String, call_id: String, name: String, args: String },
+}
+
+/// Stateful serializer: normalized generation events in, exact Responses API
+/// SSE frames out. Every frame carries a monotonic `sequence_number` and the
+/// precise `type` literal the openai SDK's pydantic models validate against —
+/// the shapes here are checked offline against the installed package, never
+/// written from memory.
+pub struct ResponsesSseShaper {
+    model: String,
+    response_id: String,
+    created_at: f64,
+    seq: u64,
+    prompt_tokens: usize,
+    output_tokens: usize,
+    cached_tokens: usize,
+
+    started: bool,
+    open: Option<OpenItem>,
+    closed_items: Vec<Value>,
+    output_index: usize,
+
+    finish: String,
+    errored: Option<String>,
+    terminal_emitted: bool,
+}
+
+impl ResponsesSseShaper {
+    pub fn new(model: &str, prompt_tokens: usize) -> Self {
+        Self {
+            model: model.to_string(),
+            response_id: ids::response_id(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as f64)
+                .unwrap_or(0.0),
+            seq: 0,
+            prompt_tokens,
+            output_tokens: 0,
+            cached_tokens: 0,
+            started: false,
+            open: None,
+            closed_items: Vec::new(),
+            output_index: 0,
+            finish: "stop".into(),
+            errored: None,
+            terminal_emitted: false,
+        }
+    }
+
+    fn frame(&mut self, ty: &str, mut body: Value) -> (String, Value) {
+        let seq = self.seq;
+        self.seq += 1;
+        body["type"] = json!(ty);
+        body["sequence_number"] = json!(seq);
+        (ty.to_string(), body)
+    }
+
+    /// The in-flight Response object snapshot. Output reflects CLOSED items
+    /// in emission order; at terminal status the caller has already closed
+    /// everything, so the array is complete.
+    fn response_snapshot(&self, status: &str, include_usage: bool) -> Value {
+        let incomplete = status == "incomplete";
+        let mut resp = json!({
+            "id": self.response_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": status,
+            "error": self.errored.as_ref().map(|e| json!({"code": "generation_failed", "message": e})),
+            "incomplete_details": if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
+            "model": self.model,
+            "output": self.closed_items,
+            "parallel_tool_calls": true,
+            "tool_choice": "auto",
+            "tools": [],
+        });
+        if include_usage {
+            resp["usage"] = json!({
+                "input_tokens": self.prompt_tokens,
+                "input_tokens_details": {"cached_tokens": self.cached_tokens},
+                "output_tokens": self.output_tokens,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": self.prompt_tokens + self.output_tokens,
+            });
+        }
+        resp
+    }
+
+    fn start_frames(&mut self) -> Vec<(String, Value)> {
+        vec![
+            self.frame("response.created", json!({"response": self.response_snapshot("in_progress", false)})),
+            self.frame("response.in_progress", json!({"response": self.response_snapshot("in_progress", false)})),
+        ]
+    }
+
+    /// Close whichever item is open, emitting its done-frames in order and
+    /// moving the rendered item into closed_items. Returns the frames.
+    fn close_open_item(&mut self) -> Vec<(String, Value)> {
+        let Some(open) = self.open.take() else { return Vec::new() };
+        let idx = self.output_index;
+        self.output_index += 1;
+        match open {
+            OpenItem::Reasoning { id, text } => {
+                let item = json!({
+                    "type": "reasoning",
+                    "id": id,
+                    "summary": [{"type": "summary_text", "text": text}],
+                });
+                let frames = vec![
+                    self.frame("response.reasoning_summary_text.done", json!({
+                        "item_id": id,
+                        "output_index": idx,
+                        "summary_index": 0,
+                        "text": text,
+                    })),
+                    self.frame("response.reasoning_summary_part.done", json!({
+                        "item_id": id,
+                        "output_index": idx,
+                        "summary_index": 0,
+                        "part": {"type": "summary_text", "text": text},
+                    })),
+                    self.frame("response.output_item.done", json!({
+                        "output_index": idx,
+                        "item": item.clone(),
+                    })),
+                ];
+                self.closed_items.push(item);
+                frames
+            }
+            OpenItem::Message { id, text } => {
+                let item = json!({
+                    "type": "message",
+                    "id": id,
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                });
+                let frames = vec![
+                    self.frame("response.output_text.done", json!({
+                        "item_id": id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "text": text,
+                        "logprobs": [],
+                    })),
+                    self.frame("response.content_part.done", json!({
+                        "item_id": id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": text, "annotations": []},
+                    })),
+                    self.frame("response.output_item.done", json!({
+                        "output_index": idx,
+                        "item": item.clone(),
+                    })),
+                ];
+                self.closed_items.push(item);
+                frames
+            }
+            OpenItem::FunctionCall { item_id, call_id, name, args } => {
+                let item = json!({
+                    "type": "function_call",
+                    "id": item_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args,
+                    "status": "completed",
+                });
+                let frames = vec![
+                    self.frame("response.function_call_arguments.done", json!({
+                        "item_id": item_id,
+                        "output_index": idx,
+                        "arguments": args,
+                    })),
+                    self.frame("response.output_item.done", json!({
+                        "output_index": idx,
+                        "item": item.clone(),
+                    })),
+                ];
+                self.closed_items.push(item);
+                frames
+            }
+        }
+    }
+
+    /// Feed one normalized event; receive the SSE frames it produces.
+    /// Frame order inside one feed is significant — callers must preserve it.
+    pub fn feed(&mut self, ev: ResponsesIn) -> Vec<(String, Value)> {
+        let mut out: Vec<(String, Value)> = Vec::new();
+        if self.terminal_emitted {
+            return out;
+        }
+        if !self.started {
+            self.started = true;
+            out.extend(self.start_frames());
+        }
+        match ev {
+            ResponsesIn::Reasoning(t) => {
+                let is_open_reasoning = matches!(self.open, Some(OpenItem::Reasoning { .. }));
+                if !is_open_reasoning {
+                    out.extend(self.close_open_item());
+                    let id = ids::reasoning_id();
+                    self.open = Some(OpenItem::Reasoning { id: id.clone(), text: String::new() });
+                    out.push(self.frame("response.output_item.added", json!({
+                        "output_index": self.output_index,
+                        "item": {"type": "reasoning", "id": id, "summary": []},
+                    })));
+                    out.push(self.frame("response.reasoning_summary_part.added", json!({
+                        "item_id": id,
+                        "output_index": self.output_index,
+                        "summary_index": 0,
+                        "part": {"type": "summary_text", "text": ""},
+                    })));
+                }
+                let mut delta_id = None;
+                if let Some(OpenItem::Reasoning { id, text }) = self.open.as_mut() {
+                    text.push_str(&t);
+                    delta_id = Some(id.clone());
+                }
+                if let Some(id) = delta_id {
+                    out.push(self.frame("response.reasoning_summary_text.delta", json!({
+                        "item_id": id,
+                        "output_index": self.output_index,
+                        "summary_index": 0,
+                        "delta": t,
+                    })));
+                }
+            }
+            ResponsesIn::Text(t) => {
+                let is_open_message = matches!(self.open, Some(OpenItem::Message { .. }));
+                if !is_open_message {
+                    out.extend(self.close_open_item());
+                    let id = ids::message_id();
+                    self.open = Some(OpenItem::Message { id: id.clone(), text: String::new() });
+                    out.push(self.frame("response.output_item.added", json!({
+                        "output_index": self.output_index,
+                        "item": {"type": "message", "id": id, "role": "assistant", "status": "in_progress", "content": []},
+                    })));
+                    out.push(self.frame("response.content_part.added", json!({
+                        "item_id": id,
+                        "output_index": self.output_index,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })));
+                }
+                let mut delta_id = None;
+                if let Some(OpenItem::Message { id, text }) = self.open.as_mut() {
+                    text.push_str(&t);
+                    delta_id = Some(id.clone());
+                }
+                if let Some(id) = delta_id {
+                    out.push(self.frame("response.output_text.delta", json!({
+                        "item_id": id,
+                        "output_index": self.output_index,
+                        "content_index": 0,
+                        "delta": t,
+                        "logprobs": [],
+                    })));
+                }
+            }
+            ResponsesIn::ToolStart { name } => {
+                out.extend(self.close_open_item());
+                let item_id = ids::function_call_id();
+                let call_id = ids::call_id();
+                self.open = Some(OpenItem::FunctionCall {
+                    item_id: item_id.clone(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    args: String::new(),
+                });
+                out.push(self.frame("response.output_item.added", json!({
+                    "output_index": self.output_index,
+                    "item": {
+                        "type": "function_call",
+                        "id": item_id,
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": "",
+                        "status": "in_progress",
+                    },
+                })));
+            }
+            ResponsesIn::ToolArgs(args) => {
+                let mut delta_id = None;
+                if let Some(OpenItem::FunctionCall { item_id, args: acc, .. }) = self.open.as_mut() {
+                    acc.push_str(&args);
+                    delta_id = Some(item_id.clone());
+                }
+                if let Some(id) = delta_id {
+                    out.push(self.frame("response.function_call_arguments.delta", json!({
+                        "item_id": id,
+                        "output_index": self.output_index,
+                        "delta": args,
+                    })));
+                }
+            }
+            ResponsesIn::Finish(f) => {
+                self.finish = f;
+            }
+            ResponsesIn::Usage { output_tokens } => {
+                self.output_tokens = output_tokens;
+            }
+            ResponsesIn::Error(e) => {
+                out.extend(self.close_open_item());
+                self.errored = Some(e);
+                let snap = self.response_snapshot("failed", true);
+                out.push(self.frame("response.failed", json!({"response": snap})));
+                self.terminal_emitted = true;
+            }
+            ResponsesIn::End => {
+                out.extend(self.close_open_item());
+                let status = if self.errored.is_some() {
+                    "failed"
+                } else if self.finish == "length" {
+                    "incomplete"
+                } else {
+                    "completed"
+                };
+                let ty = match status {
+                    "failed" => "response.failed",
+                    "incomplete" => "response.incomplete",
+                    _ => "response.completed",
+                };
+                let snap = self.response_snapshot(status, true);
+                out.push(self.frame(ty, json!({"response": snap})));
+                self.terminal_emitted = true;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +986,232 @@ mod tests {
         let out = shape_response(&r, "qwen4");
         let output = out["output"].as_array().unwrap();
         assert!(output.iter().all(|i| i["type"] != "reasoning"));
+    }
+
+    // ---- SSE shaper: exact frame order and indexing ------------------------
+
+    fn collect(shaper: &mut ResponsesSseShaper, events: Vec<ResponsesIn>) -> Vec<(String, Value)> {
+        let mut all = Vec::new();
+        for ev in events {
+            all.extend(shaper.feed(ev));
+        }
+        all
+    }
+
+    fn types(frames: &[(String, Value)]) -> Vec<&str> {
+        frames.iter().map(|(_, v)| v["type"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn sse_simple_text_exact_frame_order() {
+        let mut s = ResponsesSseShaper::new("qwen4", 30);
+        let frames = collect(&mut s, vec![
+            ResponsesIn::Text("hel".into()),
+            ResponsesIn::Text("lo".into()),
+            ResponsesIn::Finish("stop".into()),
+            ResponsesIn::Usage { output_tokens: 2 },
+            ResponsesIn::End,
+        ]);
+        assert_eq!(types(&frames), vec![
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ]);
+        // sequence_number strictly monotonic from 0
+        for (i, (_, v)) in frames.iter().enumerate() {
+            assert_eq!(v["sequence_number"].as_u64().unwrap(), i as u64, "frame {i}");
+        }
+        // deltas concatenate to the done text
+        let deltas: String = frames.iter()
+            .filter(|(_, v)| v["type"] == "response.output_text.delta")
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(deltas, "hello");
+        let done = frames.iter().find(|(_, v)| v["type"] == "response.output_text.done").unwrap();
+        assert_eq!(done.1["text"], "hello");
+        // terminal frame carries usage and the completed output item
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        assert_eq!(completed.1["response"]["usage"]["output_tokens"], 2);
+        assert_eq!(completed.1["response"]["usage"]["input_tokens"], 30);
+        assert_eq!(completed.1["response"]["output"][0]["type"], "message");
+        assert_eq!(completed.1["response"]["output"][0]["content"][0]["text"], "hello");
+        assert_eq!(completed.1["response"]["status"], "completed");
+    }
+
+    #[test]
+    fn sse_reasoning_then_text_lifecycle() {
+        let mut s = ResponsesSseShaper::new("qwen4", 10);
+        let frames = collect(&mut s, vec![
+            ResponsesIn::Reasoning("think".into()),
+            ResponsesIn::Text("answer".into()),
+            ResponsesIn::Finish("stop".into()),
+            ResponsesIn::Usage { output_tokens: 5 },
+            ResponsesIn::End,
+        ]);
+        let t = types(&frames);
+        // reasoning lifecycle completes before the message item opens
+        let pos = |name: &str| t.iter().position(|x| x == &name).unwrap();
+        assert!(pos("response.output_item.added") < pos("response.reasoning_summary_part.added"));
+        assert!(pos("response.reasoning_summary_text.delta") < pos("response.reasoning_summary_text.done"));
+        assert!(pos("response.reasoning_summary_text.done") < pos("response.reasoning_summary_part.done"));
+        assert!(pos("response.reasoning_summary_part.done") < pos("response.output_item.done"));
+        // first output_item.done is the reasoning close; message open follows
+        let first_done = pos("response.output_item.done");
+        let summary_delta = pos("response.reasoning_summary_text.delta");
+        assert!(summary_delta < first_done);
+        // reasoning output_index 0, message output_index 1
+        let msg_added = frames.iter().filter(|(_, v)| v["type"] == "response.output_item.added").nth(1).unwrap();
+        assert_eq!(msg_added.1["output_index"], 1);
+        assert_eq!(msg_added.1["item"]["type"], "message");
+        // final snapshot: reasoning item then message item
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        let out = completed.1["response"]["output"].as_array().unwrap();
+        assert_eq!(out[0]["type"], "reasoning");
+        assert_eq!(out[0]["summary"][0]["text"], "think");
+        assert_eq!(out[1]["type"], "message");
+    }
+
+    #[test]
+    fn sse_two_function_calls_nested_cyrillic_args() {
+        let mut s = ResponsesSseShaper::new("qwen4", 10);
+        let args1 = "{\"city\":\"Париж\",\"nested\":{\"a\":[1,2]}}";
+        let args2 = "{\"expr\":\"2+2\"}";
+        let frames = collect(&mut s, vec![
+            ResponsesIn::ToolStart { name: "get_weather".into() },
+            ResponsesIn::ToolArgs(args1[..20].into()),
+            ResponsesIn::ToolArgs(args1[20..].into()),
+            ResponsesIn::ToolStart { name: "calc".into() },
+            ResponsesIn::ToolArgs(args2.into()),
+            ResponsesIn::Finish("tool_calls".into()),
+            ResponsesIn::Usage { output_tokens: 9 },
+            ResponsesIn::End,
+        ]);
+        let t = types(&frames);
+        // first call fully closes before the second opens
+        let done1 = t.iter().position(|x| x == &"response.function_call_arguments.done").unwrap();
+        let added_positions: Vec<usize> = t.iter().enumerate()
+            .filter_map(|(i, x)| if *x == "response.output_item.added" { Some(i) } else { None })
+            .collect();
+        assert_eq!(added_positions.len(), 2);
+        assert!(done1 < added_positions[1], "call 1 closes before call 2 opens");
+        // argument deltas concatenate exactly — cyrillic survives fragmentation
+        let deltas: String = frames.iter()
+            .filter(|(_, v)| v["type"] == "response.function_call_arguments.delta")
+            .filter(|(_, v)| v["output_index"] == 0)
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(deltas, args1);
+        // each call has distinct item_id AND call_id
+        let items: Vec<&Value> = frames.iter()
+            .filter(|(_, v)| v["type"] == "response.output_item.added")
+            .map(|(_, v)| &v["item"])
+            .collect();
+        assert_ne!(items[0]["id"], items[1]["id"]);
+        assert_ne!(items[0]["call_id"], items[1]["call_id"]);
+        assert!(items[0]["call_id"].as_str().unwrap().starts_with("call_"));
+        // final output has both calls in order, args as strings
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        let out = completed.1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["name"], "get_weather");
+        assert_eq!(out[0]["arguments"], args1);
+        assert_eq!(out[1]["name"], "calc");
+        // output_index monotonic across the whole stream
+        let indices: Vec<u64> = frames.iter()
+            .filter(|(_, v)| v.get("output_index").is_some())
+            .map(|(_, v)| v["output_index"].as_u64().unwrap())
+            .collect();
+        for w in indices.windows(2) {
+            assert!(w[1] >= w[0], "output_index never decreases: {indices:?}");
+        }
+    }
+
+    #[test]
+    fn sse_length_finish_yields_incomplete() {
+        let mut s = ResponsesSseShaper::new("qwen4", 10);
+        let frames = collect(&mut s, vec![
+            ResponsesIn::Text("trunc".into()),
+            ResponsesIn::Finish("length".into()),
+            ResponsesIn::Usage { output_tokens: 3 },
+            ResponsesIn::End,
+        ]);
+        let t = types(&frames);
+        assert!(t.contains(&"response.incomplete"));
+        assert!(!t.contains(&"response.completed"));
+        let inc = frames.iter().find(|(_, v)| v["type"] == "response.incomplete").unwrap();
+        assert_eq!(inc.1["response"]["status"], "incomplete");
+        assert_eq!(inc.1["response"]["incomplete_details"]["reason"], "max_output_tokens");
+    }
+
+    #[test]
+    fn sse_driver_error_mid_message_no_completed() {
+        let mut s = ResponsesSseShaper::new("qwen4", 10);
+        let frames = collect(&mut s, vec![
+            ResponsesIn::Text("partial".into()),
+            ResponsesIn::Error("driver wedged".into()),
+        ]);
+        let t = types(&frames);
+        assert!(t.contains(&"response.failed"), "{t:?}");
+        assert!(!t.contains(&"response.completed"), "no completed after failure");
+        let failed = frames.iter().find(|(_, v)| v["type"] == "response.failed").unwrap();
+        assert_eq!(failed.1["response"]["error"]["message"], "driver wedged");
+        // the partial message is still closed honestly before the failure frame
+        assert!(t.contains(&"response.output_item.done"));
+    }
+
+    #[test]
+    fn sse_interleaved_text_call_text_keeps_emission_order() {
+        let mut s = ResponsesSseShaper::new("qwen4", 10);
+        let frames = collect(&mut s, vec![
+            ResponsesIn::Text("let me check".into()),
+            ResponsesIn::ToolStart { name: "calc".into() },
+            ResponsesIn::ToolArgs("{\"e\":1}".into()),
+            ResponsesIn::Text("and the result".into()),
+            ResponsesIn::Finish("stop".into()),
+            ResponsesIn::Usage { output_tokens: 7 },
+            ResponsesIn::End,
+        ]);
+        let completed = frames.iter().find(|(_, v)| v["type"] == "response.completed").unwrap();
+        let out = completed.1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 3, "message, call, message in order: {out:?}");
+        assert_eq!(out[0]["type"], "message");
+        assert_eq!(out[0]["content"][0]["text"], "let me check");
+        assert_eq!(out[1]["type"], "function_call");
+        assert_eq!(out[2]["type"], "message");
+        assert_eq!(out[2]["content"][0]["text"], "and the result");
+        // second message is a NEW item with a fresh id
+        assert_ne!(out[0]["id"], out[2]["id"]);
+    }
+
+    #[test]
+    fn sse_no_deltas_after_item_done() {
+        // structural invariant: once output_item.done fires for an index, no
+        // further frame carries that output_index — verified on a mixed stream
+        let mut s = ResponsesSseShaper::new("qwen4", 10);
+        let frames = collect(&mut s, vec![
+            ResponsesIn::Reasoning("r".into()),
+            ResponsesIn::Text("t".into()),
+            ResponsesIn::ToolStart { name: "f".into() },
+            ResponsesIn::ToolArgs("{}".into()),
+            ResponsesIn::Finish("stop".into()),
+            ResponsesIn::End,
+        ]);
+        let mut done_indices: Vec<u64> = Vec::new();
+        for (_, v) in &frames {
+            if v["type"] == "response.output_item.done" {
+                done_indices.push(v["output_index"].as_u64().unwrap());
+            } else if v.get("output_index").is_some() && v["type"] != "response.output_item.added" {
+                let idx = v["output_index"].as_u64().unwrap();
+                assert!(!done_indices.contains(&idx),
+                    "{} frame arrived for already-closed output_index {idx}", v["type"]);
+            }
+        }
     }
 }
