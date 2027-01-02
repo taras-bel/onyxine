@@ -75,6 +75,16 @@ pub struct SessionSnapshot {
     /// design exists to prevent).
     pub pos: usize,
     pub tokens: Vec<u32>,
+    /// Device-resident recurrent state, downloaded at capture time. The
+    /// host mirrors above step only on host-fallback excursions — after
+    /// device decode they lag, and the device copies are authoritative.
+    /// Restoring a session means re-uploading these, exactly like
+    /// `PromptCkpt` does. `(layer, data)` pairs, recurrent layers only.
+    pub dev_gdn_state: Vec<(usize, Vec<f32>)>,
+    pub dev_gdn_hist: Vec<(usize, Vec<f32>)>,
+    /// Device PLE conv state — present only when the device PLE chain was
+    /// seeded at capture time (mirrors the PromptCkpt rule).
+    pub dev_ple_convst: Option<Vec<f32>>,
 }
 
 fn vec_bytes<T>(v: &[T]) -> usize {
@@ -116,6 +126,15 @@ impl SessionSnapshot {
         }
         total += vec_bytes(&self.ple_conv);
         total += vec_bytes(&self.tokens);
+        for (_, l) in &self.dev_gdn_state {
+            total += vec_bytes(l);
+        }
+        for (_, l) in &self.dev_gdn_hist {
+            total += vec_bytes(l);
+        }
+        if let Some(b) = &self.dev_ple_convst {
+            total += vec_bytes(b);
+        }
         // vec headers of the per-layer containers themselves
         total += std::mem::size_of::<Vec<f32>>() * (self.kv_k.len() + self.kv_v.len() + self.idx_raw.len() + self.gdn_state.len() + self.gdn_conv.len());
         total
@@ -285,6 +304,9 @@ mod tests {
             ple_dev_seeded: true,
             pos,
             tokens: vec![0u32; pos],
+            dev_gdn_state: (0..n_rec).map(|l| (n_attn + l, vec![0.0f32; 256])).collect(),
+            dev_gdn_hist: (0..n_rec).map(|l| (n_attn + l, vec![0.0f32; 96])).collect(),
+            dev_ple_convst: Some(vec![0.0f32; 40]),
         }
     }
 
@@ -311,6 +333,9 @@ mod tests {
         expect += n * 32 * 4; // gdn_conv
         expect += 48 * 4; // ple_conv
         expect += pos * 4; // tokens
+        expect += n_rec * 256 * 4; // dev_gdn_state
+        expect += n_rec * 96 * 4; // dev_gdn_hist
+        expect += 40 * 4; // dev_ple_convst
         expect += std::mem::size_of::<Vec<f32>>() * n * 5; // per-layer vec headers
         assert_eq!(snap.byte_size(), expect, "byte_size formula drifted");
     }

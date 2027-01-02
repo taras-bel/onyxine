@@ -471,6 +471,61 @@ fn truncate_host_state_impl(cfg: &Q4Config, st: &mut Q4State, pos: usize) {
     }
 }
 
+/// Host-state half of session-snapshot restore (T5-10), engine-free so the
+/// replacement semantics are testable on synthetic state. Wholesale
+/// assignment, never truncation: the snapshot belongs to a different
+/// conversation, so positions mean nothing across the swap. Returns false
+/// on shape mismatch — the caller must treat that as a hard error, because
+/// a half-restored session is silent corruption.
+fn restore_host_snapshot_impl(cfg: &Q4Config, st: &mut Q4State, snap: &crate::q4snapshot::SessionSnapshot) -> bool {
+    if snap.kv_k.len() != cfg.n_layer
+        || snap.kv_v.len() != cfg.n_layer
+        || snap.gdn_state.len() != cfg.n_layer
+        || snap.gdn_conv.len() != cfg.n_layer
+        || snap.tokens.len() != snap.pos
+    {
+        return false;
+    }
+    // attention layers: lengths must be internally consistent — the flat
+    // vectors are position-major strides of the layer dimensions
+    let nkv = cfg.n_head_kv;
+    let hd = cfg.head_dim;
+    let idx_dim = cfg.idx_dim;
+    for l in 0..cfg.n_layer {
+        if cfg.recurrent.get(l).copied().unwrap_or(false) {
+            continue;
+        }
+        let len = snap.kv_len.get(l).copied().unwrap_or(0);
+        if snap.kv_k[l].len() != len * nkv * hd
+            || snap.kv_v[l].len() != len * nkv * hd
+            || snap.idx_raw[l].len() != len * idx_dim
+        {
+            return false;
+        }
+    }
+    st.kv_k = snap.kv_k.clone();
+    st.kv_v = snap.kv_v.clone();
+    st.kv_len = snap.kv_len.clone();
+    st.idx_raw = snap.idx_raw.clone();
+    st.idx_pooled = snap.idx_pooled.clone();
+    st.gdn_state = snap.gdn_state.clone();
+    st.gdn_conv = snap.gdn_conv.clone();
+    if st.ple_conv.len() == snap.ple_conv.len() {
+        st.ple_conv.copy_from_slice(&snap.ple_conv);
+    }
+    st.ple_host_steps = snap.ple_host_steps;
+    st.ple_dev_steps = snap.ple_dev_steps;
+    st.ple_dev_seeded = snap.ple_dev_seeded;
+    st.pos = snap.pos;
+    st.tokens = snap.tokens.clone();
+    // per-position speculative snapshots are keyed by absolute position and
+    // belong to whichever session filled them — foreign state here is silent
+    // corruption, exactly the bug class T5-10 exists to prevent
+    st.ple_snap.clear();
+    st.ple_snap_steps.clear();
+    true
+}
+
 /// Route-table invariant (T1-02): a zero-miss resolution is only sound when
 /// every consumed pointer is non-null — the GEMV phase dereferences the table
 /// unconditionally, so a null entry means device-address-0 access and a dead
@@ -13294,6 +13349,183 @@ impl Q4Exp {
         Ok(())
     }
 
+    /// T5-10: capture a full session snapshot — every byte needed to
+    /// reconstruct this session on a clean slot later. Unlike `PromptCkpt`
+    /// this owns the attention KV and indexer state, because a session
+    /// swap means those positions get overwritten by a different
+    /// conversation. Device-resident recurrent state is downloaded exactly
+    /// like the checkpoint capture: after device decode the host mirrors
+    /// lag and only the device copies are authoritative.
+    pub fn capture_session_snapshot(
+        &self,
+        st: &Q4State,
+        provenance: crate::q4snapshot::SnapshotProvenance,
+    ) -> Option<crate::q4snapshot::SessionSnapshot> {
+        let cu = self.w.cuda.as_ref()?;
+        if self.gdndev.is_empty() {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_d_state;
+        let nvh = cfg.ssm_dt_rank;
+        let conv_ch = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+        let dc = cfg.ssm_d_conv;
+        let hfloats = conv_ch * (dc - 1);
+        let mut dev_gdn_state = Vec::new();
+        let mut dev_gdn_hist = Vec::new();
+        for l in 0..cfg.n_layer {
+            if !cfg.recurrent[l] {
+                continue;
+            }
+            let gd = self.gdndev.get(l).and_then(|g| g.as_ref())?;
+            let mut sbuf = vec![0f32; nvh * hd * hd];
+            if !cu.download(&gd.state, &mut sbuf) {
+                return None;
+            }
+            let mut hbuf = vec![0f32; hfloats];
+            if !cu.download(&gd.hist, &mut hbuf) {
+                return None;
+            }
+            dev_gdn_state.push((l, sbuf));
+            dev_gdn_hist.push((l, hbuf));
+        }
+        let dev_ple_convst = if st.ple_dev_seeded {
+            let pd = self.pledev.as_ref()?;
+            let floats = cfg.n_embd * cfg.hc * pd.hist;
+            let mut buf = vec![0f32; floats];
+            if !cu.download(&pd.convst, &mut buf) {
+                return None;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        Some(crate::q4snapshot::SessionSnapshot {
+            provenance,
+            kv_k: st.kv_k.clone(),
+            kv_v: st.kv_v.clone(),
+            kv_len: st.kv_len.clone(),
+            idx_raw: st.idx_raw.clone(),
+            idx_pooled: st.idx_pooled.clone(),
+            gdn_state: st.gdn_state.clone(),
+            gdn_conv: st.gdn_conv.clone(),
+            ple_conv: st.ple_conv.clone(),
+            ple_host_steps: st.ple_host_steps,
+            ple_dev_steps: st.ple_dev_steps,
+            ple_dev_seeded: st.ple_dev_seeded,
+            pos: st.pos,
+            tokens: st.tokens.clone(),
+            dev_gdn_state,
+            dev_gdn_hist,
+            dev_ple_convst,
+        })
+    }
+
+    /// T5-10: restore a session snapshot into the live state. Unlike
+    /// `restore_prompt_ckpt` this is a wholesale replacement, not a rewind:
+    /// the caller has evicted or never held this session's content, so the
+    /// KV/indexer vectors are overwritten rather than truncated. Three
+    /// device-facing steps are required:
+    ///
+    /// 1. re-upload recurrent state (same as checkpoint restore),
+    /// 2. re-upload the attention KV/indexer prefix rows — the device
+    ///    position-major caches hold whatever session ran last at those
+    ///    positions, and the indexed kernels read them unconditionally,
+    /// 3. invalidate the per-position speculative snapshots, which are
+    ///    keyed by position and would silently serve foreign state.
+    pub fn restore_session_snapshot(
+        &self,
+        st: &mut Q4State,
+        snap: &crate::q4snapshot::SessionSnapshot,
+    ) -> Result<()> {
+        let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
+        let cu = &*cu_arc;
+        // validate BEFORE any device mutation — a shape mismatch means the
+        // caller mixed snapshots across models, and bailing after the first
+        // upload would leave device and host state irreconcilably mixed
+        if snap.kv_k.len() != self.cfg.n_layer
+            || snap.gdn_state.len() != self.cfg.n_layer
+            || snap.tokens.len() != snap.pos
+        {
+            anyhow::bail!(
+                "snapshot shape mismatch: layers {}/{} tokens {}/{}",
+                snap.kv_k.len(),
+                self.cfg.n_layer,
+                snap.tokens.len(),
+                snap.pos,
+            );
+        }
+        for (l, buf) in &snap.dev_gdn_state {
+            let gd = self.gdndev.get(*l).and_then(|g| g.as_ref())
+                .ok_or_else(|| anyhow::anyhow!("snapshot restore missing gdndev l{l}"))?;
+            if !cu.upload(&gd.state, buf) {
+                anyhow::bail!("snapshot restore state upload l{l}");
+            }
+        }
+        for (l, buf) in &snap.dev_gdn_hist {
+            let gd = self.gdndev.get(*l).and_then(|g| g.as_ref())
+                .ok_or_else(|| anyhow::anyhow!("snapshot restore missing gdndev l{l}"))?;
+            if !cu.upload(&gd.hist, buf) {
+                anyhow::bail!("snapshot restore hist upload l{l}");
+            }
+        }
+        if let Some(buf) = &snap.dev_ple_convst {
+            let pd = self.pledev.as_ref().ok_or_else(|| anyhow::anyhow!("snapshot restore missing pledev"))?;
+            if !cu.upload(&pd.convst, buf) {
+                anyhow::bail!("snapshot restore ple convst upload");
+            }
+        }
+
+        // wholesale host-state replacement — the free-function core is the
+        // CPU-testable half; a shape mismatch here means the caller mixed
+        // snapshots across models, so refuse loudly rather than half-restore
+        if !restore_host_snapshot_impl(&self.cfg, st, snap) {
+            anyhow::bail!(
+                "snapshot shape mismatch: layers {}/{} tokens {}/{}",
+                snap.kv_k.len(),
+                st.kv_k.len(),
+                snap.tokens.len(),
+                snap.pos,
+            );
+        }
+
+        // device KV/indexer prefix refresh: rows below pos in the device
+        // position-major caches belong to the session that ran last, and
+        // the indexed attention kernels read them without any validity
+        // tracking — they must be overwritten before the next forward
+        let devcap = self.qsa_devcap();
+        let nkv = self.cfg.n_head_kv;
+        let hd = self.cfg.head_dim;
+        let idx_dim = self.cfg.idx_dim;
+        for l in 0..self.cfg.n_layer {
+            if self.cfg.recurrent.get(l).copied().unwrap_or(false) {
+                continue;
+            }
+            let qd = match self.qsadev.get(l).and_then(|q| q.as_ref()) {
+                Some(q) => q,
+                None => continue,
+            };
+            let rows = st.kv_len.get(l).copied().unwrap_or(0).min(devcap);
+            let stride = nkv * hd;
+            let kfloats = rows * stride;
+            if kfloats > 0 && st.kv_k[l].len() >= kfloats {
+                if !cu.upload(&qd.kvk, &st.kv_k[l][..kfloats]) {
+                    anyhow::bail!("snapshot restore kvk upload l{l}");
+                }
+                if !cu.upload(&qd.kvv, &st.kv_v[l][..kfloats]) {
+                    anyhow::bail!("snapshot restore kvv upload l{l}");
+                }
+            }
+            let ifloats = rows * idx_dim;
+            if ifloats > 0 && st.idx_raw[l].len() >= ifloats {
+                if !cu.upload(&qd.idxk, &st.idx_raw[l][..ifloats]) {
+                    anyhow::bail!("snapshot restore idxk upload l{l}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn spec_rollback_cap(&self) -> usize {
         if self.specsnap_cap == 0 {
             return 0;
@@ -13946,8 +14178,131 @@ mod tests {
         }
     }
 
+    // ---- T5-10: session snapshot host-restore ----------------------------
+
+    fn snap_from_state(st: &Q4State) -> crate::q4snapshot::SessionSnapshot {
+        crate::q4snapshot::SessionSnapshot {
+            provenance: crate::q4snapshot::SnapshotProvenance {
+                model_fingerprint: 1,
+                template_hash: 1,
+                rope_base_bits: 10000f32.to_bits(),
+                kv_mode: 0,
+            },
+            kv_k: st.kv_k.clone(),
+            kv_v: st.kv_v.clone(),
+            kv_len: st.kv_len.clone(),
+            idx_raw: st.idx_raw.clone(),
+            idx_pooled: st.idx_pooled.clone(),
+            gdn_state: st.gdn_state.clone(),
+            gdn_conv: st.gdn_conv.clone(),
+            ple_conv: st.ple_conv.clone(),
+            ple_host_steps: st.ple_host_steps,
+            ple_dev_steps: st.ple_dev_steps,
+            ple_dev_seeded: st.ple_dev_seeded,
+            pos: st.pos,
+            tokens: st.tokens.clone(),
+            dev_gdn_state: Vec::new(),
+            dev_gdn_hist: Vec::new(),
+            dev_ple_convst: None,
+        }
+    }
+
+    fn fill_session(cfg: &Q4Config, st: &mut Q4State, positions: usize, tag: f32) {
+        for l in 0..cfg.n_layer {
+            for p in 0..positions {
+                synth_append(cfg, st, l, p, tag);
+            }
+        }
+        st.pos = positions;
+        st.tokens = (0..positions as u32).collect();
+    }
+
     #[test]
-    fn truncate_host_state_zero_and_midblock() {
+    fn snapshot_restore_replaces_foreign_session_wholesale() {
+        let cfg = synthetic_cfg(2);
+        // session A: the one we snapshot
+        let mut a = Q4State::new(&cfg);
+        fill_session(&cfg, &mut a, 12, 1.0);
+        let snap = snap_from_state(&a);
+        // the slot then runs session B — longer, different content
+        let mut st = Q4State::new(&cfg);
+        fill_session(&cfg, &mut st, 20, 9.0);
+        // restore must reproduce A exactly, including lengths — not truncate
+        // B's tail or merge anything
+        assert!(restore_host_snapshot_impl(&cfg, &mut st, &snap));
+        assert_eq!(st.pos, 12);
+        assert_eq!(st.tokens.len(), 12);
+        for l in 0..2 {
+            assert_eq!(st.kv_len[l], 12, "kv_len l{l}");
+            assert_eq!(st.kv_k[l].len(), 12 * cfg.n_head_kv * cfg.head_dim, "kv_k stride l{l}");
+            assert_eq!(st.kv_k[l], a.kv_k[l], "kv_k content l{l}");
+            assert_eq!(st.kv_v[l], a.kv_v[l], "kv_v content l{l}");
+            assert_eq!(st.idx_raw[l], a.idx_raw[l], "idx_raw l{l}");
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_layer_count_mismatch() {
+        let cfg = synthetic_cfg(2);
+        let mut a = Q4State::new(&cfg);
+        fill_session(&cfg, &mut a, 8, 1.0);
+        let mut snap = snap_from_state(&a);
+        snap.kv_k.pop(); // a snapshot from a 1-layer model in a 2-layer world
+        let mut st = Q4State::new(&cfg);
+        fill_session(&cfg, &mut st, 8, 9.0);
+        let before = st.kv_k.clone();
+        assert!(!restore_host_snapshot_impl(&cfg, &mut st, &snap), "must refuse");
+        assert_eq!(st.kv_k, before, "refusal must not mutate");
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_stride_inconsistency() {
+        let cfg = synthetic_cfg(1);
+        let mut a = Q4State::new(&cfg);
+        fill_session(&cfg, &mut a, 8, 1.0);
+        let mut snap = snap_from_state(&a);
+        // corrupt: kv_len claims 4 positions but the flat vector holds 8
+        snap.kv_len[0] = 4;
+        let mut st = Q4State::new(&cfg);
+        assert!(!restore_host_snapshot_impl(&cfg, &mut st, &snap));
+    }
+
+    #[test]
+    fn snapshot_restore_clears_speculative_position_snapshots() {
+        let cfg = synthetic_cfg(1);
+        let mut a = Q4State::new(&cfg);
+        fill_session(&cfg, &mut a, 8, 1.0);
+        let snap = snap_from_state(&a);
+        let mut st = Q4State::new(&cfg);
+        fill_session(&cfg, &mut st, 8, 2.0);
+        // speculative-verify snapshots keyed by absolute position, filled by
+        // session B — foreign state after the swap
+        st.ple_snap = vec![vec![1.0f32; 4]; 3];
+        st.ple_snap_steps = vec![1, 2, 3];
+        assert!(restore_host_snapshot_impl(&cfg, &mut st, &snap));
+        assert!(st.ple_snap.is_empty(), "foreign positional state must die");
+        assert!(st.ple_snap_steps.is_empty());
+    }
+
+    #[test]
+    fn snapshot_restore_is_independent_of_snapshot() {
+        let cfg = synthetic_cfg(1);
+        let mut a = Q4State::new(&cfg);
+        fill_session(&cfg, &mut a, 8, 1.0);
+        let snap = snap_from_state(&a);
+        let mut st = Q4State::new(&cfg);
+        assert!(restore_host_snapshot_impl(&cfg, &mut st, &snap));
+        // mutate the restored state — the snapshot must not observe it,
+        // because the next restore of the same session depends on isolation
+        st.kv_k[0][0] = 999.0;
+        assert_ne!(snap.kv_k[0][0], 999.0, "restore must deep-copy");
+        let mut st2 = Q4State::new(&cfg);
+        assert!(restore_host_snapshot_impl(&cfg, &mut st2, &snap));
+        assert_ne!(st2.kv_k[0][0], 999.0, "second restore must be pristine");
+    }
+
+    #[test]
+fn truncate_host_state_zero_and_midblock() {
         let cfg = synthetic_cfg(1);
         let mut st = Q4State::new(&cfg);
         for p in 0..11 {
