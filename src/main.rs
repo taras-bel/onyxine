@@ -4995,13 +4995,65 @@ fn q4_prepare_session(
     sess: &mut Q4Session,
     ids: &[u32],
     session_key: &str,
+    snapshots: &mut onyxine::q4snapshot::SnapshotStore,
+    provenance: &onyxine::q4snapshot::SnapshotProvenance,
 ) -> Q4Plan {
     if sess.session_key.as_deref() != Some(session_key) {
-        if sess.session_key.is_some() {
-            eprintln!("[q4job] session-key switch — full KV reset");
+        // T5-10: a key switch is no longer an automatic reset. The outgoing
+        // session's full state is captured into the budgeted store, and the
+        // incoming key gets its snapshot back if one survives — the exact
+        // llama.cpp slot-checkpoint semantics the T5-06 contract was always
+        // meant to grow into. Capture failure (no CUDA, wrong shape) degrades
+        // to the old reset behaviour honestly.
+        if let Some(old_key) = sess.session_key.clone() {
+            if !sess.processed.is_empty() {
+                if let Some(snap) = eng.capture_session_snapshot(&sess.st, *provenance, &sess.text_form) {
+                    let kb = snap.byte_size() / 1024;
+                    snapshots.insert(&old_key, snap);
+                    eprintln!("[q4job] session '{old_key}' captured ({kb} KiB) — {} session(s) resident", snapshots.len());
+                } else {
+                    eprintln!("[q4job] session '{old_key}' capture unavailable — state dropped");
+                }
+            }
         }
         q4_reset_session(eng, sess);
         sess.session_key = Some(session_key.to_string());
+        // restore phase: provenance mismatch is a full reset by spec — the
+        // snapshot is dropped rather than partially reused, because silent
+        // half-state is worse than none
+        let incoming = if snapshots
+            .peek(session_key)
+            .map(|s| s.provenance.matches(provenance))
+            .unwrap_or(false)
+        {
+            snapshots.take(session_key)
+        } else {
+            if snapshots.contains(session_key) {
+                snapshots.evict(session_key);
+                eprintln!("[q4job] session '{session_key}' snapshot provenance mismatch — dropped");
+            }
+            None
+        };
+        if let Some(snap) = incoming {
+            let ntok = snap.tokens.len();
+            let text_form = snap.text_form.clone();
+            match eng.restore_session_snapshot(&mut sess.st, &snap) {
+                Ok(()) => {
+                    sess.processed = snap.tokens.clone();
+                    sess.text_form = text_form;
+                    // logits/checkpoint of the pre-swap occupant are foreign
+                    // positional state — same invalidation class as ple_snap
+                    sess.ckpt = None;
+                    sess.ckpt_logits.clear();
+                    sess.last_logits.clear();
+                    eprintln!("[q4job] session '{session_key}' restored ({ntok} tokens)");
+                }
+                Err(e) => {
+                    eprintln!("[q4job] session '{session_key}' restore failed: {e} — full reset");
+                    q4_reset_session(eng, sess);
+                }
+            }
+        }
     }
     let ckpt_tokens = sess.ckpt.as_ref().map(|c| c.prompt_tokens);
     let mut plan = q4_alignment_decision(
@@ -5781,6 +5833,35 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
             eprintln!("[qwen4exp-server] driver ready");
             let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
             let dtok = Tokenizer::from_gguf(&gg2).expect("driver tokenizer");
+            // T5-10: cross-session snapshot store. The budget is conservative
+            // because KV dominates bytes and host RAM is shared with the
+            // expert tier — 1 GiB holds a dozen mid-size sessions; override
+            // with ONYXINE_Q4_SNAPSHOT_MB. Provenance is constant within one
+            // process by construction (model, template, rope, kv mode never
+            // change at runtime); it exists so a future persistent or shared
+            // store can never silently mix configurations.
+            let snap_budget = onyxine::envcfg::var("ONYXINE_Q4_SNAPSHOT_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1024)
+                * 1024
+                * 1024;
+            let mut snapshots = onyxine::q4snapshot::SnapshotStore::new(snap_budget);
+            let provenance = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                path2.hash(&mut h);
+                std::fs::metadata(&path2).map(|m| m.len()).unwrap_or(0).hash(&mut h);
+                let model_fp = h.finish();
+                let mut h2 = std::collections::hash_map::DefaultHasher::new();
+                gg2.get_str("tokenizer.chat_template").unwrap_or("").hash(&mut h2);
+                onyxine::q4snapshot::SnapshotProvenance {
+                    model_fingerprint: model_fp,
+                    template_hash: h2.finish(),
+                    rope_base_bits: eng.cfg.rope_base.to_bits(),
+                    kv_mode: 0,
+                }
+            };
             let mut genv_cache: Option<onyxine::grammar::GrammarEnv> = None;
             loop {
                 // Idle aliveness proof, same contract as the cont scheduler:
@@ -5836,7 +5917,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 let plan_reused_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let plan_reused_atomic2 = plan_reused_atomic.clone();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let plan = q4_prepare_session(&eng, &mut sess, &job.ids, &job.session_key);
+                    let plan = q4_prepare_session(&eng, &mut sess, &job.ids, &job.session_key, &mut snapshots, &provenance);
                     plan_reused_atomic2.store(plan.reused as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(tx) = plan_tx {
                         // The handler may already be gone; that is not a job

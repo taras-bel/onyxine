@@ -75,6 +75,11 @@ pub struct SessionSnapshot {
     /// design exists to prevent).
     pub pos: usize,
     pub tokens: Vec<u32>,
+    /// Byte-exact text form of `tokens` as the client saw it — serve-layer
+    /// state, but it rides in the snapshot because a restored session must
+    /// reproduce the exact bytes the chat template will diff against; the
+    /// spec lists it as part of the session state explicitly.
+    pub text_form: Vec<u8>,
     /// Device-resident recurrent state, downloaded at capture time. The
     /// host mirrors above step only on host-fallback excursions — after
     /// device decode they lag, and the device copies are authoritative.
@@ -126,6 +131,7 @@ impl SessionSnapshot {
         }
         total += vec_bytes(&self.ple_conv);
         total += vec_bytes(&self.tokens);
+        total += self.text_form.len();
         for (_, l) in &self.dev_gdn_state {
             total += vec_bytes(l);
         }
@@ -483,6 +489,7 @@ mod tests
             ple_dev_seeded: true,
             pos,
             tokens: vec![0u32; pos],
+            text_form: vec![0u8; pos * 2],
             dev_gdn_state: (0..n_rec).map(|l| (n_attn + l, vec![0.0f32; 256])).collect(),
             dev_gdn_hist: (0..n_rec).map(|l| (n_attn + l, vec![0.0f32; 96])).collect(),
             dev_ple_convst: Some(vec![0.0f32; 40]),
@@ -649,6 +656,7 @@ mod tests
         expect += n * 32 * 4; // gdn_conv
         expect += 48 * 4; // ple_conv
         expect += pos * 4; // tokens
+        expect += pos * 2; // text_form
         expect += n_rec * 256 * 4; // dev_gdn_state
         expect += n_rec * 96 * 4; // dev_gdn_hist
         expect += 40 * 4; // dev_ple_convst

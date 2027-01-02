@@ -13360,6 +13360,7 @@ impl Q4Exp {
         &self,
         st: &Q4State,
         provenance: crate::q4snapshot::SnapshotProvenance,
+        text_form: &[u8],
     ) -> Option<crate::q4snapshot::SessionSnapshot> {
         let cu = self.w.cuda.as_ref()?;
         if self.gdndev.is_empty() {
@@ -13415,6 +13416,7 @@ impl Q4Exp {
             ple_dev_seeded: st.ple_dev_seeded,
             pos: st.pos,
             tokens: st.tokens.clone(),
+            text_form: text_form.to_vec(),
             dev_gdn_state,
             dev_gdn_hist,
             dev_ple_convst,
@@ -14201,6 +14203,7 @@ mod tests {
             ple_dev_seeded: st.ple_dev_seeded,
             pos: st.pos,
             tokens: st.tokens.clone(),
+            text_form: Vec::new(),
             dev_gdn_state: Vec::new(),
             dev_gdn_hist: Vec::new(),
             dev_ple_convst: None,
