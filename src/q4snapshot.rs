@@ -246,8 +246,187 @@ impl SnapshotStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// T5-10 slice D: periodic recurrent checkpoints and the rollback plan
+//
+// Why periodic checkpoints exist at all: attention KV below position L is
+// valid after any suffix edit (prefix KV never changes), but the GDN/PLE
+// recurrence is a running state — there is no way to "truncate" it to L.
+// The only honest source of recurrent state at L is a checkpoint captured
+// at some c <= L plus a re-forward of the known tokens in between.
+
+/// One periodic checkpoint: the recurrent state at exactly `pos`. Device
+/// downloads ride along for the same reason as in the session snapshot —
+/// after device decode the host mirrors lag.
+pub struct GdnCheckpoint {
+    pub pos: usize,
+    pub gdn_state: Vec<Vec<f32>>,
+    pub gdn_conv: Vec<Vec<f32>>,
+    pub ple_conv: Vec<f32>,
+    pub ple_host_steps: u64,
+    pub ple_dev_steps: u64,
+    pub ple_dev_seeded: bool,
+    pub dev_gdn_state: Vec<(usize, Vec<f32>)>,
+    pub dev_gdn_hist: Vec<(usize, Vec<f32>)>,
+    pub dev_ple_convst: Option<Vec<f32>>,
+}
+
+impl GdnCheckpoint {
+    pub fn byte_size(&self) -> usize {
+        let mut total = vec_bytes(&self.ple_conv);
+        for l in &self.gdn_state {
+            total += vec_bytes(l);
+        }
+        for l in &self.gdn_conv {
+            total += vec_bytes(l);
+        }
+        for (_, l) in &self.dev_gdn_state {
+            total += vec_bytes(l);
+        }
+        for (_, l) in &self.dev_gdn_hist {
+            total += vec_bytes(l);
+        }
+        if let Some(b) = &self.dev_ple_convst {
+            total += vec_bytes(b);
+        }
+        total
+    }
+}
+
+/// Ring of the last periodic checkpoints. The budget is in real bytes per
+/// the spec (the recurrent state size is model-fixed, so depth in tokens
+/// is a derived consequence, not the other way round). Positions are
+/// strictly increasing — the ring never holds two checkpoints of one
+/// position, because a re-captured position is newer information, not
+/// additional.
+pub struct CheckpointRing {
+    budget_bytes: usize,
+    entries: std::collections::VecDeque<GdnCheckpoint>,
+    total_bytes: usize,
+}
+
+impl CheckpointRing {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            entries: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Insert a checkpoint. Positions must advance monotonically — a pos
+    /// that does not exceed the newest entry means the session was rolled
+    /// back, in which case the caller must `truncate_after` first; pushing
+    /// stale positions is a logic error, not a storage decision.
+    pub fn push(&mut self, ckpt: GdnCheckpoint) {
+        if let Some(back) = self.entries.back() {
+            assert!(
+                ckpt.pos > back.pos,
+                "checkpoint positions must increase: {} <= {}",
+                ckpt.pos,
+                back.pos
+            );
+        }
+        self.total_bytes += ckpt.byte_size();
+        self.entries.push_back(ckpt);
+        while self.total_bytes > self.budget_bytes && self.entries.len() > 1 {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes -= old.byte_size();
+            }
+        }
+    }
+
+    /// Drop everything after `pos` — the session rolled back, so later
+    /// checkpoints describe a future that no longer exists. Checkpoints
+    /// AT or before pos stay: they are exactly what the replay needs.
+    pub fn truncate_after(&mut self, pos: usize) {
+        while let Some(back) = self.entries.back() {
+            if back.pos > pos {
+                if let Some(old) = self.entries.pop_back() {
+                    self.total_bytes -= old.byte_size();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Newest checkpoint at or below `pos` — the rollback starting point.
+    pub fn nearest_at_or_below(&self, pos: usize) -> Option<&GdnCheckpoint> {
+        // entries are position-ordered; scan from the back for the first fit
+        self.entries.iter().rev().find(|c| c.pos <= pos)
+    }
+
+    pub fn positions(&self) -> Vec<usize> {
+        self.entries.iter().map(|c| c.pos).collect()
+    }
+}
+
+/// Longest common prefix of two token-id sequences — the ONLY correct LCP
+/// basis per the spec: byte-level or retokenized comparisons diverge at
+/// BPE merge boundaries, so the comparison happens on ids exactly as the
+/// renderer produced them, never on text.
+pub fn compute_lcp_tokens(processed: &[u32], new_prompt: &[u32]) -> usize {
+    let mut n = 0;
+    while n < processed.len() && n < new_prompt.len() && processed[n] == new_prompt[n] {
+        n += 1;
+    }
+    n
+}
+
+/// What the driver must do to reuse a session at LCP position `lcp` when
+/// the slot currently holds `live_end` tokens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RollbackPlan {
+    /// Nothing to roll back: the new prompt extends the current state
+    /// exactly. Prefill starts at the live end with zero state surgery.
+    Extend,
+    /// Exact hit on a checkpoint: restore recurrent state from the
+    /// checkpoint at `pos`, replay nothing, truncate KV/indexer to `pos`.
+    RewindTo { pos: usize },
+    /// Restore the checkpoint at `ckpt`, re-forward the known tokens in
+    /// `[ckpt, to)` without sampling, then truncate KV/indexer to `to`.
+    Replay { ckpt: usize, to: usize },
+    /// No usable state at all: full reset and honest re-prefill.
+    Reset,
+}
+
+/// Decide the rollback. `checkpoint_positions` must be sorted ascending
+/// (the ring's `positions()` output); `live_end` is the slot's current
+/// token count. Pure function — the whole decision is testable without
+/// any engine, which is the point of factoring it out.
+pub fn plan_rollback(lcp: usize, live_end: usize, checkpoint_positions: &[usize]) -> RollbackPlan {
+    if lcp == 0 {
+        return RollbackPlan::Reset;
+    }
+    if lcp >= live_end {
+        // the whole live state is a prefix of the new prompt — extension,
+        // not rollback (lcp can never exceed live_end by construction)
+        return RollbackPlan::Extend;
+    }
+    // lcp < live_end: a genuine rollback. The caller represents the
+    // prompt-end checkpoint in checkpoint_positions when it exists.
+    match checkpoint_positions.iter().rev().copied().find(|&c| c <= lcp) {
+        Some(c) if c == lcp => RollbackPlan::RewindTo { pos: c },
+        Some(c) => RollbackPlan::Replay { ckpt: c, to: lcp },
+        // no checkpoint at or below lcp: replay from zero is a full
+        // prefill in disguise — honest reset is the same work with less
+        // machinery, so the plan admits it
+        None => RollbackPlan::Reset,
+    }
+}
+
 #[cfg(test)]
-mod tests {
+mod tests
+ {
     use super::*;
 
     fn prov() -> SnapshotProvenance {
@@ -308,6 +487,143 @@ mod tests {
             dev_gdn_hist: (0..n_rec).map(|l| (n_attn + l, vec![0.0f32; 96])).collect(),
             dev_ple_convst: Some(vec![0.0f32; 40]),
         }
+    }
+
+    // ---- slice D: checkpoints and rollback planning ---------------------
+
+    fn ckpt(pos: usize, state_floats: usize) -> GdnCheckpoint {
+        GdnCheckpoint {
+            pos,
+            gdn_state: vec![vec![0.0f32; state_floats]],
+            gdn_conv: vec![vec![0.0f32; 8]],
+            ple_conv: vec![0.0f32; 4],
+            ple_host_steps: pos as u64,
+            ple_dev_steps: pos as u64,
+            ple_dev_seeded: true,
+            dev_gdn_state: vec![(0, vec![0.0f32; state_floats])],
+            dev_gdn_hist: vec![(0, vec![0.0f32; 16])],
+            dev_ple_convst: None,
+        }
+    }
+
+    #[test]
+    fn ring_budget_evicts_oldest_positions_first() {
+        let one = ckpt(64, 32).byte_size();
+        let mut ring = CheckpointRing::new(one * 2 + 1); // room for exactly 2
+        ring.push(ckpt(64, 32));
+        ring.push(ckpt(128, 32));
+        ring.push(ckpt(192, 32));
+        assert_eq!(ring.len(), 2, "budget holds two");
+        assert_eq!(ring.positions(), vec![128, 192], "oldest evicted");
+        assert!(ring.total_bytes() <= one * 2 + 1);
+    }
+
+    #[test]
+    fn ring_positions_must_increase() {
+        let mut ring = CheckpointRing::new(usize::MAX);
+        ring.push(ckpt(64, 8));
+        ring.push(ckpt(128, 8));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ring.push(ckpt(128, 8));
+        }));
+        assert!(r.is_err(), "stale position push must be a logic error");
+    }
+
+    #[test]
+    fn ring_truncate_after_drops_the_erased_future() {
+        let mut ring = CheckpointRing::new(usize::MAX);
+        for p in [64, 128, 192, 256] {
+            ring.push(ckpt(p, 8));
+        }
+        ring.truncate_after(150);
+        assert_eq!(ring.positions(), vec![64, 128], "future beyond rollback dies");
+        // and a re-captured position sequence can continue from there
+        ring.push(ckpt(192, 8));
+        assert_eq!(ring.positions(), vec![64, 128, 192]);
+    }
+
+    #[test]
+    fn ring_nearest_at_or_below() {
+        let mut ring = CheckpointRing::new(usize::MAX);
+        for p in [64, 128, 192] {
+            ring.push(ckpt(p, 8));
+        }
+        assert_eq!(ring.nearest_at_or_below(200).map(|c| c.pos), Some(192));
+        assert_eq!(ring.nearest_at_or_below(192).map(|c| c.pos), Some(192), "exact hit inclusive");
+        assert_eq!(ring.nearest_at_or_below(100).map(|c| c.pos), Some(64));
+        assert_eq!(ring.nearest_at_or_below(63).map(|c| c.pos), None);
+    }
+
+    #[test]
+    fn lcp_tokens_exact_prefix_semantics() {
+        let a: Vec<u32> = vec![1, 2, 3, 4, 5];
+        assert_eq!(compute_lcp_tokens(&a, &a), 5, "identical sequences");
+        assert_eq!(compute_lcp_tokens(&a, &[1, 2, 3, 4, 5, 6]), 5, "extension");
+        assert_eq!(compute_lcp_tokens(&a, &[1, 2, 3]), 3, "new prompt is a prefix");
+        assert_eq!(compute_lcp_tokens(&a, &[1, 2, 9, 4, 5]), 2, "edit in the middle");
+        assert_eq!(compute_lcp_tokens(&a, &[9, 2, 3, 4, 5]), 0, "edit at the head");
+        assert_eq!(compute_lcp_tokens(&a, &[]), 0, "empty prompt");
+        assert_eq!(compute_lcp_tokens(&[], &[1]), 0, "empty processed");
+    }
+
+    #[test]
+    fn rollback_plan_extend_cases() {
+        // new prompt exactly repeats the live state
+        assert_eq!(plan_rollback(100, 100, &[64]), RollbackPlan::Extend);
+        // pure continuation — no surgery at all
+        assert_eq!(plan_rollback(100, 100, &[]), RollbackPlan::Extend);
+    }
+
+    #[test]
+    fn rollback_plan_reset_cases() {
+        assert_eq!(plan_rollback(0, 100, &[64]), RollbackPlan::Reset, "nothing shared");
+        // rollback needed but no checkpoint covers it — honest reset beats
+        // a replay-from-zero that costs the same with more machinery
+        assert_eq!(plan_rollback(32, 100, &[64, 128]), RollbackPlan::Reset);
+    }
+
+    #[test]
+    fn rollback_plan_exact_checkpoint_hit() {
+        assert_eq!(
+            plan_rollback(64, 100, &[64, 128]),
+            RollbackPlan::RewindTo { pos: 64 },
+            "checkpoint exactly at LCP needs no replay"
+        );
+    }
+
+    #[test]
+    fn rollback_plan_replay_window() {
+        assert_eq!(
+            plan_rollback(100, 200, &[64, 128]),
+            RollbackPlan::Replay { ckpt: 64, to: 100 },
+            "nearest checkpoint below LCP, replay the gap"
+        );
+        // checkpoint beyond the LCP is useless — must pick the one below
+        assert_eq!(
+            plan_rollback(70, 200, &[64, 128, 192]),
+            RollbackPlan::Replay { ckpt: 64, to: 70 }
+        );
+    }
+
+    #[test]
+    fn rollback_plan_boundary_adversarial() {
+        // LCP one token past a checkpoint: replay of exactly one token
+        assert_eq!(
+            plan_rollback(65, 200, &[64]),
+            RollbackPlan::Replay { ckpt: 64, to: 65 }
+        );
+        // LCP one token BEFORE the checkpoint: the checkpoint is in the
+        // erased future and must not be used
+        assert_eq!(
+            plan_rollback(63, 200, &[64]),
+            RollbackPlan::Reset,
+            "checkpoint beyond LCP is foreign state"
+        );
+        // LCP exactly at live end minus one token of suffix
+        assert_eq!(
+            plan_rollback(199, 200, &[64, 128, 192]),
+            RollbackPlan::Replay { ckpt: 192, to: 199 }
+        );
     }
 
     #[test]
