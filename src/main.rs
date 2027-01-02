@@ -4131,6 +4131,7 @@ fn spawn_drain_orchestrator(
     mut trigger_rx: tokio::sync::watch::Receiver<bool>,
     health: ServerHealth,
     grace_secs: u64,
+    hard_exit: bool,
 ) -> std::sync::Arc<tokio::sync::Notify> {
     let axum_shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
     let axum2 = axum_shutdown.clone();
@@ -4177,13 +4178,18 @@ fn spawn_drain_orchestrator(
         axum2.notify_one();
         // hard watchdog: grace already elapsed; a wedged driver gets one more
         // window before the process answers with a nonzero exit instead of
-        // hanging forever in a half-shutdown state
-        let hard = std::time::Duration::from_secs(grace_secs.max(5));
-        std::thread::spawn(move || {
-            std::thread::sleep(hard);
-            eprintln!("[shutdown] hard timeout after drain — exiting with code 1 (wedged driver?)");
-            std::process::exit(1);
-        });
+        // hanging forever in a half-shutdown state. `hard_exit` exists because
+        // the watchdog is a dead-man switch on the PROCESS — correct in
+        // production, a 15-second time bomb inside a shared test harness
+        // (CI evidence 2027-01-02: exit(1) mid-run, all tests green).
+        if hard_exit {
+            let hard = std::time::Duration::from_secs(grace_secs.max(5));
+            std::thread::spawn(move || {
+                std::thread::sleep(hard);
+                eprintln!("[shutdown] hard timeout after drain — exiting with code 1 (wedged driver?)");
+                std::process::exit(1);
+            });
+        }
     });
     axum_shutdown
 }
@@ -4619,7 +4625,7 @@ async fn serve(
     if let Some(met) = &sec.metrics {
         spawn_metrics_health_updater(met.clone(), drain_health.clone(), state.limiter.clone());
     }
-    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs);
+    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs, true);
     // /shutdown exposure rule: an unauthenticated kill switch on a network
     // bind is a vulnerability, not a feature. Loopback-only binds may serve
     // it open (the parent-GUI case); anything wider requires the api key —
@@ -5510,7 +5516,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
     if let Some(met) = &sec.metrics {
         spawn_metrics_health_updater(met.clone(), drain_health.clone(), state.limiter.clone());
     }
-    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs);
+    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs, true);
     // /shutdown exposure rule: an unauthenticated kill switch on a network
     // bind is a vulnerability, not a feature. Loopback-only binds may serve
     // it open (the parent-GUI case); anything wider requires the api key —
@@ -5942,7 +5948,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
     if let Some(met) = &sec.metrics {
         spawn_metrics_health_updater(met.clone(), drain_health.clone(), state.limiter.clone());
     }
-    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs);
+    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs, true);
     // /shutdown exposure rule: an unauthenticated kill switch on a network
     // bind is a vulnerability, not a feature. Loopback-only binds may serve
     // it open (the parent-GUI case); anything wider requires the api key —
@@ -12888,7 +12894,7 @@ mod t517_tests {
         health.set_phase(EnginePhase::Ready);
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         drain.register(&live);
-        let notify = spawn_drain_orchestrator(drain.clone(), rx, health.clone(), 15);
+        let notify = spawn_drain_orchestrator(drain.clone(), rx, health.clone(), 15, false);
 
         // nothing happens before the trigger
         tokio::task::yield_now().await;
