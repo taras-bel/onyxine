@@ -230,6 +230,25 @@ impl ServeMetrics {
         self.queue_depth.store(n as u64, Ordering::Relaxed);
     }
 
+    /// Queue-depth accounting: q4_submit increments after a successful
+    /// enqueue, the driver decrements at dequeue. A job error after dequeue
+    /// never double-counts — the decrement already happened.
+    pub fn inc_queue_depth(&self) {
+        self.queue_depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_queue_depth(&self) {
+        // saturating: a decrement without a matching increment (driver
+        // restart mid-queue) must never wrap the gauge negative
+        let mut cur = self.queue_depth.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.queue_depth.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn set_generation_active(&self, active: bool) {
         self.generation_active.store(active as u64, Ordering::Relaxed);
     }

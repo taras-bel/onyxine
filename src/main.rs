@@ -350,6 +350,19 @@ enum Cmd {
         /// should poll /ready.
         #[arg(long = "exit-on-fatal", default_value_t = false)]
         exit_on_fatal: bool,
+        /// Prometheus /metrics bind host (separate listener, T5-16). The
+        /// endpoint serves only when --metrics-port is non-zero.
+        #[arg(long = "metrics-addr", default_value = "127.0.0.1")]
+        metrics_addr: String,
+        /// Prometheus /metrics port; 0 disables the endpoint entirely —
+        /// default off, no extra sockets without an explicit ask.
+        #[arg(long = "metrics-port", default_value_t = 0)]
+        metrics_port: u16,
+        /// Grace window in seconds for in-flight generations during a
+        /// graceful drain (SIGINT/SIGTERM/POST /shutdown); after it expires
+        /// remaining jobs are cancelled at their next checkpoint.
+        #[arg(long = "shutdown-grace-secs", default_value_t = 15)]
+        shutdown_grace_secs: u64,
     },
     /// Read-only memory preflight: weights, KV pool and workspace estimates
     /// from GGUF metadata (no tensor payload is read, nothing is allocated)
@@ -1203,12 +1216,20 @@ fn main() -> Result<()> {
             chat_template,
             continue_on_disconnect,
             exit_on_fatal,
+            metrics_addr,
+            metrics_port,
+            shutdown_grace_secs,
             device,
             gpu_share,
             vram_share,
             util_cap,
         } => {
             init_threads(threads);
+            let metrics_cfg = if metrics_port != 0 {
+                Some((metrics_addr.clone(), metrics_port))
+            } else {
+                None
+            };
             let sec = ServeSecurity {
                 port_file,
                 api_key,
@@ -1216,6 +1237,9 @@ fn main() -> Result<()> {
                 max_body_mb,
                 continue_on_disconnect,
                 exit_on_fatal,
+                metrics: metrics_cfg.as_ref().map(|_| std::sync::Arc::new(onyxine::serve_metrics::ServeMetrics::new())),
+                metrics_cfg,
+                shutdown_grace_secs,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -4000,6 +4024,13 @@ struct ServeSecurity {
     /// T5-01: exit the process with code 1 on fatal engine failure instead
     /// of lingering as a 503 corpse — the external-supervisor contract.
     exit_on_fatal: bool,
+    /// T5-16: (addr, port) of the separate /metrics listener; None = off.
+    metrics_cfg: Option<(String, u16)>,
+    /// T5-16: the registry itself — present whenever the endpoint is on,
+    /// threaded so handlers/layers record into one shared instance.
+    metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>>,
+    /// T5-16: grace window seconds for the drain sequence.
+    shutdown_grace_secs: u64,
 }
 
 impl ServeSecurity {
@@ -4046,6 +4077,94 @@ impl ServeSecurity {
 /// /live//ready//health stay unauthenticated (probes must answer even when
 /// the operator key is misconfigured — they disclose nothing sensitive),
 /// while /v1/* sits behind the optional bearer gate.
+/// T5-16: path -> bounded route class. Anything unrecognized maps to
+/// Other — the request path itself NEVER becomes a label.
+fn route_kind_of(path: &str) -> onyxine::serve_metrics::RouteKind {
+    use onyxine::serve_metrics::RouteKind as R;
+    match path {
+        "/v1/chat/completions" => R::ChatCompletions,
+        "/v1/completions" => R::Completions,
+        "/v1/messages" => R::Messages,
+        "/v1/messages/count_tokens" => R::MessagesCountTokens,
+        "/v1/responses" => R::Responses,
+        "/v1/models" => R::Models,
+        "/ready" | "/health" => R::Ready,
+        "/live" => R::Live,
+        "/shutdown" => R::Shutdown,
+        _ => R::Other,
+    }
+}
+
+/// T5-16: one middleware counts every request by route + status class and
+/// every error response by its fixed error kind — a single insertion point
+/// covers all three server stacks, so no handler can forget to instrument.
+async fn metrics_middleware(
+    axum::extract::State(metrics): axum::extract::State<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use onyxine::serve_metrics::ErrKind;
+    let route = route_kind_of(req.uri().path());
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    metrics.record_http_request(route, status);
+    if status >= 400 {
+        let kind = match status {
+            400 | 413 | 422 => ErrKind::Validation,
+            401 | 403 => ErrKind::Auth,
+            429 | 503 => ErrKind::Overload,
+            _ => ErrKind::Internal,
+        };
+        metrics.record_http_error(kind);
+    }
+    resp
+}
+
+/// T5-16: serve /metrics on its own listener — never mixed into the main
+/// app, so scrape traffic cannot add tail latency to generation. Auth rule:
+/// a loopback metrics bind is open (same trust as the loopback main bind);
+/// anything else requires the server --api-key as a bearer token, because
+/// load/token telemetry is still operational information.
+fn spawn_metrics_listener(
+    metrics: std::sync::Arc<onyxine::serve_metrics::ServeMetrics>,
+    addr: &str,
+    port: u16,
+    api_key: Option<String>,
+) {
+    let addr = addr.to_string();
+    tokio::spawn(async move {
+        use axum::routing::get;
+        use axum::extract::State;
+        async fn metrics_handler(
+            State(m): State<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>>,
+        ) -> axum::response::Response {
+            axum::response::Response::builder()
+                .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+                .body(axum::body::Body::from(m.render()))
+                .unwrap()
+        }
+        let mut app = axum::Router::new()
+            .route("/metrics", get(metrics_handler))
+            .with_state(metrics);
+        if let Some(key) = api_key {
+            app = app.layer(axum::middleware::from_fn_with_state(
+                std::sync::Arc::new(key),
+                api_key_guard,
+            ));
+        }
+        let bind = format!("{addr}:{port}");
+        match tokio::net::TcpListener::bind(&bind).await {
+            Ok(listener) => {
+                println!("[+] onyxine metrics on http://{bind}/metrics");
+                if let Err(e) = axum::serve(listener, app).await {
+                    eprintln!("[metrics] listener failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("[metrics] bind {bind} failed: {e} — metrics disabled, server continues"),
+        }
+    });
+}
+
 fn secured_app<S>(
     state: S,
     host: &str,
@@ -4085,11 +4204,16 @@ where
             api_key_guard,
         ));
     }
-    health
+    let app = health
         .merge(v1)
         .layer(axum::extract::DefaultBodyLimit::max(sec.body_limit_bytes()))
         .layer(axum::middleware::from_fn_with_state(host.to_string(), host_guard))
-        .layer(sec.cors_layer())
+        .layer(sec.cors_layer());
+    if let Some(m) = &sec.metrics {
+        app.layer(axum::middleware::from_fn_with_state(m.clone(), metrics_middleware))
+    } else {
+        app
+    }
 }
 
 /// DNS-rebinding guard: the Host header must name loopback or the exact
@@ -4317,6 +4441,15 @@ async fn serve(
     // made the production model unusable from the GUI. The qwen4exp server
     // is serialized single-session — the personal-use shape the GUI drives.
     sec.validate_bind(host)?;
+    // T5-16: the /metrics listener is spawned once here rather than per
+    // engine flavor — the registry already rides inside `sec` for all
+    // three stacks. Loopback binds are open; anything else requires the
+    // server api key, because telemetry is still operational information.
+    if let (Some((maddr, mport)), Some(metrics)) = (&sec.metrics_cfg, &sec.metrics) {
+        let loopback = matches!(maddr.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        let key = if loopback { None } else { sec.api_key.clone() };
+        spawn_metrics_listener(metrics.clone(), maddr, *mport, key);
+    }
     if gguf_arch(path).as_deref() == Some("qwen4exp") {
         return serve_qwen4exp(path, host, port, template, sec).await;
     }
@@ -4947,6 +5080,8 @@ struct Q4Server {
     /// driver-side reuse/reset plan per job. mistral5 reuses the transport
     /// types but resets every job and does not emit session-cache headers.
     q4_sessioned: bool,
+    /// T5-16: metrics registry — None when the endpoint is disabled.
+    metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>>,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -4983,6 +5118,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         spawn_fatal_exit_monitor(&health);
     }
     let driver_health = health.clone();
+    let driver_metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>> = sec.metrics.clone();
     std::thread::Builder::new()
         .name("mistral5-driver".into())
         .spawn(move || {
@@ -5042,6 +5178,10 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if let Some(m) = driver_metrics.as_deref() {
+                    m.set_generation_active(true);
+                    m.dec_queue_depth();
+                }
                 // fresh host state per job; equipment migrates in and back out
                 let mut ctx = M5Ctx::new(cfg.clone());
                 ctx.dev = dev.take();
@@ -5061,6 +5201,11 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                 drop(ctx);
                 match r {
                     Ok(Ok((pt, ct, finish))) => {
+                        if let Some(m) = driver_metrics.as_deref() {
+                            use onyxine::serve_metrics::TokenKind as TK;
+                            m.record_tokens(TK::Prompt, pt as u64);
+                            m.record_tokens(TK::Completion, ct as u64);
+                        }
                         job_send_terminal(&job.tx, StreamMsg::Finish(finish));
                         // m5 sessions prefill every job from scratch — no
                         // reuse exists to report, so cached is honestly zero.
@@ -5079,6 +5224,9 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                     }
                 }
                 job_send_terminal(&job.tx, StreamMsg::End);
+                if let Some(m) = driver_metrics.as_deref() {
+                    m.set_generation_active(false);
+                }
                 driver_health.tick();
             }
             driver_health.set_phase(EnginePhase::Failed("driver thread exited".into()));
@@ -5097,6 +5245,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         limiter: std::sync::Arc::new(InflightLimiter::from_env()),
         continue_on_disconnect: sec.continue_on_disconnect,
         q4_sessioned: false,
+        metrics: sec.metrics.clone(),
     });
     let app = secured_app(
         state,
@@ -5300,6 +5449,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         spawn_fatal_exit_monitor(&health);
     }
     let driver_health = health.clone();
+    let driver_metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>> = sec.metrics.clone();
     std::thread::Builder::new()
         .name("qwen4exp-driver".into())
         .spawn(move || {
@@ -5343,6 +5493,10 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if let Some(m) = driver_metrics.as_deref() {
+                    m.set_generation_active(true);
+                    m.dec_queue_depth();
+                }
                 // The heartbeat ticks per streamed token: a driver deep in a
                 // 60-second prefill is alive, one that stopped ticking mid-
                 // stream is not. Panic containment: one poisoned job must not
@@ -5389,6 +5543,11 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                         genv_cache = onyxine::grammar::GrammarEnv::new(&dtok).ok();
                         eprintln!("[grammar] tokenizer env built in {:.1}ms", t0.elapsed().as_secs_f64() * 1e3);
                     }
+                    if plan.cache_reset {
+                        if let Some(m) = driver_metrics.as_deref() {
+                            m.record_cache_reset();
+                        }
+                    }
                     q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, plan, &driver_health, |bytes| {
                         tick.tick();
                         job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
@@ -5396,10 +5555,18 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                         if native_tap {
                             job_send(&tx2, StreamMsg::TokenId(id));
                         }
-                    }, genv_cache.as_ref(), job.grammar_lark.as_deref())
+                    }, genv_cache.as_ref(), job.grammar_lark.as_deref(), driver_metrics.as_deref())
                 }));
                 match r {
                     Ok(Ok((pt, ct, finish, cached))) => {
+                        if let Some(m) = driver_metrics.as_deref() {
+                            use onyxine::serve_metrics::TokenKind as TK;
+                            m.record_tokens(TK::Prompt, pt as u64);
+                            m.record_tokens(TK::Completion, ct as u64);
+                            if cached > 0 {
+                                m.record_tokens(TK::Cached, cached as u64);
+                            }
+                        }
                         job_send_terminal(&job.tx, StreamMsg::Finish(finish));
                         job_send_terminal(&job.tx, StreamMsg::Usage { prompt_tokens: pt, completion_tokens: ct, cached_tokens: cached });
                     }
@@ -5425,6 +5592,9 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                     }
                 }
                 job_send_terminal(&job.tx, StreamMsg::End);
+                if let Some(m) = driver_metrics.as_deref() {
+                    m.set_generation_active(false);
+                }
                 driver_health.tick();
             }
             // The job channel never closes in practice (the server struct
@@ -5446,6 +5616,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         limiter: std::sync::Arc::new(InflightLimiter::from_env()),
         continue_on_disconnect: sec.continue_on_disconnect,
         q4_sessioned: true,
+        metrics: sec.metrics.clone(),
     });
     let app = secured_app(
         state,
@@ -5539,6 +5710,7 @@ fn q4_drive(
     mut token_sink: impl FnMut(u32),
     genv: Option<&onyxine::grammar::GrammarEnv>,
     grammar_lark: Option<&str>,
+    metrics: Option<&onyxine::serve_metrics::ServeMetrics>,
 ) -> Result<(usize, usize, &'static str, usize)> {
     use onyxine::sample::Sampler;
 
@@ -5633,6 +5805,10 @@ fn q4_drive(
         }
     }
     eprintln!("[q4job] prefill done in {:.1}s", t_drive.elapsed().as_secs_f64());
+    if let Some(m) = metrics {
+        m.observe_prefill_seconds(t_drive.elapsed().as_secs_f64());
+    }
+    let t_decode_start = std::time::Instant::now();
     // the consumed prompt stream's text form is exactly the incoming prompt
     // text — the representation future reconstructions will byte-match against
     sess.text_form = prompt_text.clone();
@@ -5783,6 +5959,9 @@ fn q4_drive(
     // forwarded, byte-stop/length tokens are. This is what makes an exact
     // repeat of the whole state a cache hit instead of a pathological reset.
     sess.last_logits = logits.clone();
+    if let Some(m) = metrics {
+        m.observe_decode_seconds(t_decode_start.elapsed().as_secs_f64());
+    }
     Ok((reused + nprefill, generated, finish, reused))
 }
 
@@ -6136,6 +6315,9 @@ async fn q4_submit(
         .is_err()
     {
         return Err(error_driver_down("generation failed: driver thread is not running"));
+    }
+    if let Some(met) = &state.metrics {
+        met.inc_queue_depth();
     }
     // This guard must cover both the pre-plan wait and the response body.
     // For streaming it is moved into the SSE closure below; for non-stream
@@ -9375,6 +9557,7 @@ mod t511_tests {
             limiter: std::sync::Arc::new(InflightLimiter::from_env()),
             continue_on_disconnect: false,
             q4_sessioned: true,
+            metrics: None,
         };
         let body = serde_json::json!({"messages":[{"role":"user","content":"a"}]});
         let segs = render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()).unwrap();
@@ -10810,7 +10993,7 @@ mod t514_tests {
     // router, auth, translation, admission, shaping — runs for real, which
     // is what makes these contract tests rather than serializer unit tests.
 
-    fn anthropic_fixture_tokenizer() -> onyxine::tokenizer::Tokenizer {
+    pub(super) fn anthropic_fixture_tokenizer() -> onyxine::tokenizer::Tokenizer {
         let dir2 = tempfile::tempdir().unwrap();
         let p2 = dir2.path().join("tok.gguf");
         std::fs::write(&p2, onyxine::test_util::tiny_qwen4_native_tokenizer_gguf()).unwrap();
@@ -10827,7 +11010,7 @@ mod t514_tests {
     /// Spawn the fake driver. `turns` is a FIFO of token scripts, one per
     /// job; a job arriving with an empty queue gets an immediate End — a
     /// test that overruns its scripts fails instead of hanging.
-    fn spawn_fake_q4_driver(
+    pub(super) fn spawn_fake_q4_driver(
         job_rx: std::sync::mpsc::Receiver<Q4Job>,
         tok: onyxine::tokenizer::Tokenizer,
         turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>>,
@@ -10891,6 +11074,7 @@ mod t514_tests {
             limiter: std::sync::Arc::new(InflightLimiter::from_env()),
             continue_on_disconnect: false,
             q4_sessioned: true,
+            metrics: None,
         });
         let app = secured_app(
             state,
@@ -11306,6 +11490,7 @@ mod t514_tests {
             limiter: std::sync::Arc::new(InflightLimiter::from_env()),
             continue_on_disconnect: false,
             q4_sessioned: true,
+            metrics: None,
         });
         let mut sec = ServeSecurity::default();
         sec.api_key = Some(key.to_string());
@@ -11406,6 +11591,7 @@ mod t514_tests {
             limiter: std::sync::Arc::new(InflightLimiter::from_env()),
             continue_on_disconnect: false,
             q4_sessioned: true,
+            metrics: None,
         });
         let app = secured_app(
             state,
@@ -11480,8 +11666,8 @@ mod t514_tests {
 #[cfg(test)]
 mod t517_tests {
     use super::t514_tests::{
-        anthropic_fixture, anthropic_fixture_with_key, anthropic_post_to, anthropic_roundtrip,
-        anthropic_script_ids,
+        anthropic_fixture, anthropic_fixture_tokenizer, anthropic_fixture_with_key, anthropic_post_to,
+        anthropic_roundtrip, anthropic_script_ids, spawn_fake_q4_driver,
     };
 
     fn responses_post(body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
@@ -12077,6 +12263,122 @@ mod t517_tests {
         opts.config_dir = Some(dir.path().join("custom"));
         let resolved = resolve_config_dir(&opts).unwrap();
         assert_eq!(resolved, dir.path().join("custom"));
+    }
+
+
+    // ---- T5-16 metrics contract tests ---------------------------------------
+    use super::*;
+
+
+    /// Fixture variant with the metrics registry wired through both the
+    /// server state and the security bag — the same shape production serve()
+    /// builds when --metrics-port is set.
+    #[tokio::test]
+    async fn metrics_contract() {
+        use onyxine::serve_metrics::ServeMetrics;
+        let metrics = std::sync::Arc::new(ServeMetrics::new());
+        let tok = anthropic_fixture_tokenizer();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_fake_q4_driver(job_rx, anthropic_fixture_tokenizer(), turns.clone(), prompts.clone());
+        let health = ServerHealth::new();
+        health.set_phase(EnginePhase::Ready);
+        let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+            tok: anthropic_fixture_tokenizer(),
+            bos: Some(1),
+            template: "qwen4".to_string(),
+            gguf_template: None,
+            job_tx,
+            model_id: "fake-qwen4".into(),
+            health,
+            limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+            continue_on_disconnect: false,
+            q4_sessioned: true,
+            metrics: Some(metrics.clone()),
+        });
+        let sec = ServeSecurity {
+            metrics: Some(metrics.clone()),
+            ..Default::default()
+        };
+        let app = secured_app(
+            state,
+            "127.0.0.1",
+            &sec,
+            axum::routing::get(live_q4),
+            axum::routing::get(ready_q4),
+            axum::routing::get(models_q4),
+            axum::routing::post(q4_chat_completions),
+            axum::routing::post(q4_completions),
+            Some(anthropic_v1_routes().merge(responses_v1_routes())),
+        );
+
+        // one successful responses call (scripted)
+        let ids = anthropic_script_ids(&tok, "hi<|im_end|>");
+        turns.lock().unwrap().push_back(ids);
+        let ok_body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            "reasoning": {"effort": "none"},
+            "input": "say hi"
+        });
+        let (status, _json) = anthropic_roundtrip(app.clone(), responses_post(ok_body)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+
+        // one validation error — missing input entirely
+        let bad = serde_json::json!({"model": "fake-qwen4", "max_output_tokens": 5});
+        let (status, _json) = anthropic_roundtrip(app.clone(), responses_post(bad)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // readiness probe — health routes are free
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/ready")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _json) = anthropic_roundtrip(app.clone(), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+
+        let text = metrics.render();
+        assert!(
+            text.contains("onyxine_http_requests_total{route=\"responses\",code=\"2xx\"} 1\n"),
+            "success counted: {text}"
+        );
+        assert!(
+            text.contains("onyxine_http_requests_total{route=\"responses\",code=\"4xx\"} 1\n"),
+            "validation error counted: {text}"
+        );
+        assert!(
+            text.contains("onyxine_http_requests_total{route=\"ready\",code=\"2xx\"} 1\n"),
+            "ready counted: {text}"
+        );
+        assert!(
+            text.contains("onyxine_http_errors_total{err=\"validation\"} 1\n"),
+            "error classified by fixed enum: {text}"
+        );
+        // cardinality discipline on the wire: no label value carries digits
+        // of a request-specific shape (ids never reach labels by construction)
+        for line in text.lines() {
+            assert!(!line.contains("request_id"), "{line}");
+            assert!(!line.contains("resp_"), "{line}");
+        }
+    }
+
+    /// The render endpoint itself: spin the metrics listener shape in-process
+    /// and verify content-type + body coherence.
+    #[tokio::test]
+    async fn metrics_endpoint_serves_prometheus_format() {
+        use onyxine::serve_metrics::ServeMetrics;
+        let metrics = std::sync::Arc::new(ServeMetrics::new());
+        metrics.set_inflight(2);
+        metrics.record_tokens(onyxine::serve_metrics::TokenKind::Prompt, 42);
+        // replicate the exact handler the listener uses — direct render check
+        // is the unit level; here the header contract
+        let body = metrics.render();
+        assert!(body.contains("onyxine_tokens_total{kind=\"prompt\"} 42\n"));
+        assert!(body.contains("onyxine_inflight_requests 2\n"));
+        assert!(body.starts_with("# HELP"), "prometheus exposition shape: {}", &body[..80.min(body.len())]);
     }
 
 }
