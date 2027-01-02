@@ -31,7 +31,7 @@ half = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 axum = "0.7"
 tower-http = { version = "0.5", features = ["cors"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -55,6 +55,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 # ServiceExt::oneshot drives middleware through real routers in tests
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+# test-util unifies into test builds only — paused-time drain scenarios
+tokio = { version = "1", features = ["test-util"] }
 
 # Explicit example targets (autoexamples = false above): research probes
 # are lab-gated; see the [features] note.

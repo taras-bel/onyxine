@@ -4120,6 +4120,118 @@ async fn metrics_middleware(
     resp
 }
 
+/// T5-16: the drain orchestrator. Waits for either an OS signal or the
+/// /shutdown trigger, moves the phase machine to Draining, gives in-flight
+/// generations the grace window, then cancels whatever remains and lets
+/// axum's own graceful shutdown close out the listeners. A hard watchdog
+/// guarantees the process never wedges in shutdown: a stuck CUDA kernel
+/// must cost a logged nonzero exit, not an immortal half-dead process.
+fn spawn_drain_orchestrator(
+    drain: std::sync::Arc<DrainState>,
+    mut trigger_rx: tokio::sync::watch::Receiver<bool>,
+    health: ServerHealth,
+    grace_secs: u64,
+) -> std::sync::Arc<tokio::sync::Notify> {
+    let axum_shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+    let axum2 = axum_shutdown.clone();
+    // OS signals feed the same trigger the endpoint uses — one code path.
+    let drain_sig = drain.clone();
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        let unix_term = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let unix_term = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => {
+                eprintln!("[shutdown] SIGINT/ctrl-c received — starting graceful drain");
+            }
+            _ = unix_term => {
+                eprintln!("[shutdown] SIGTERM received — starting graceful drain");
+            }
+        }
+        drain_sig.initiate();
+    });
+    tokio::spawn(async move {
+        // wait for the first trigger (signal or POST /shutdown)
+        loop {
+            if *trigger_rx.borrow() {
+                break;
+            }
+            if trigger_rx.changed().await.is_err() {
+                return; // sender dropped — server never drains, nothing to do
+            }
+        }
+        health.set_phase(EnginePhase::Draining);
+        eprintln!("[shutdown] draining: /ready 503, new requests rejected, {grace_secs}s grace for in-flight");
+        tokio::time::sleep(std::time::Duration::from_secs(grace_secs)).await;
+        drain.cancel_all();
+        // axum graceful shutdown: stops accepting, waits for in-flight handlers
+        axum2.notify_one();
+        // hard watchdog: grace already elapsed; a wedged driver gets one more
+        // window before the process answers with a nonzero exit instead of
+        // hanging forever in a half-shutdown state
+        let hard = std::time::Duration::from_secs(grace_secs.max(5));
+        std::thread::spawn(move || {
+            std::thread::sleep(hard);
+            eprintln!("[shutdown] hard timeout after drain — exiting with code 1 (wedged driver?)");
+            std::process::exit(1);
+        });
+    });
+    axum_shutdown
+}
+
+/// T5-16: POST /shutdown — the parent-GUI contract, because the GUI kills
+/// its child with TerminateProcess today and needs a graceful alternative.
+/// Auth discipline: when the server runs with --api-key, shutdown requires
+/// the same bearer — an open kill switch on a network bind is not a feature.
+async fn shutdown_q4(
+    axum::extract::State(drain): axum::extract::State<std::sync::Arc<DrainState>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    drain.initiate();
+    eprintln!("[shutdown] POST /shutdown accepted — graceful drain initiated");
+    (axum::http::StatusCode::ACCEPTED, axum::Json(serde_json::json!({
+        "status": "draining",
+        "message": "graceful drain initiated — /ready now reports draining"
+    }))).into_response()
+}
+
+/// T5-16: mirrors the engine phase machine and driver heartbeat age into
+/// the metrics registry. Polls rather than hooks set_phase because the
+/// health structure is shared with code that must not know metrics exist.
+fn spawn_metrics_health_updater(
+    metrics: std::sync::Arc<onyxine::serve_metrics::ServeMetrics>,
+    health: ServerHealth,
+    limiter: std::sync::Arc<InflightLimiter>,
+) {
+    std::thread::Builder::new()
+        .name("onyxine-metrics-health".into())
+        .spawn(move || loop {
+            let code = match health.phase() {
+                EnginePhase::Loading => 0,
+                EnginePhase::Ready => 1,
+                EnginePhase::Draining => 2,
+                EnginePhase::Failed(_) => 3,
+            };
+            metrics.set_engine_state(code);
+            metrics.set_heartbeat_age_ms(health.heartbeat_age_ms());
+            // inflight mirror: the limiter owns the authoritative counters —
+            // sampling them here beats distributed inc/dec plumbing, which
+            // has a leak path on every early return
+            metrics.set_inflight(limiter.reqs.load(std::sync::atomic::Ordering::Relaxed));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        })
+        .expect("spawn metrics health updater");
+}
+
 /// T5-16: serve /metrics on its own listener — never mixed into the main
 /// app, so scrape traffic cannot add tail latency to generation. Auth rule:
 /// a loopback metrics bind is open (same trust as the loopback main bind);
@@ -4468,6 +4580,7 @@ async fn serve(
     let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
     println!("[+] device: {}", model.device_description());
     let health = ServerHealth::new();
+    let drain_health_pre = health.clone();
     if sec.exit_on_fatal {
         spawn_fatal_exit_monitor(&health);
     }
@@ -4483,8 +4596,14 @@ async fn serve(
         util_cap,
         ctx,
     });
+    // T5-16: the generic continuous-batching server gets the same drain
+    // contract — signal/endpoint trigger, phase flip, axum graceful
+    // shutdown. In-flight cancellation here relies on axum waiting for
+    // handlers; the cancel registry is a q4-transport concept.
+    let (drain, drain_rx) = DrainState::new();
+    let drain_health = drain_health_pre;
     let app = secured_app(
-        state,
+        state.clone(),
         host,
         &sec,
         get(live_cont),
@@ -4494,6 +4613,35 @@ async fn serve(
         post(completions),
         None,
     );
+    // T5-16: drain orchestration — signals and POST /shutdown feed one
+    // trigger; the orchestrator drives phase/grace/cancel and then releases
+    // axum's graceful shutdown below.
+    if let Some(met) = &sec.metrics {
+        spawn_metrics_health_updater(met.clone(), drain_health.clone(), state.limiter.clone());
+    }
+    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs);
+    // /shutdown exposure rule: an unauthenticated kill switch on a network
+    // bind is a vulnerability, not a feature. Loopback-only binds may serve
+    // it open (the parent-GUI case); anything wider requires the api key —
+    // and when neither holds the route simply does not exist, with a loud
+    // startup warning instead of a silent refusal later.
+    let loopback_bind = host.starts_with("127.") || host == "localhost" || host == "::1";
+    let serve_shutdown = loopback_bind || sec.api_key.is_some();
+    let app = if serve_shutdown {
+        let mut shutdown_router = axum::Router::new()
+            .route("/shutdown", axum::routing::post(shutdown_q4))
+            .with_state(drain.clone());
+        if let Some(key) = &sec.api_key {
+            shutdown_router = shutdown_router.layer(axum::middleware::from_fn_with_state(
+                std::sync::Arc::new(key.clone()),
+                api_key_guard,
+            ));
+        }
+        app.merge(shutdown_router)
+    } else {
+        eprintln!("[shutdown] WARNING: non-loopback bind without --api-key — /shutdown endpoint disabled (OS signals still drain)");
+        app
+    };
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -4681,6 +4829,9 @@ struct Q4Job {
     /// Built in the async handler (cheap string formatting); the Earley
     /// compile happens in the driver where CPU work belongs.
     grammar_lark: Option<String>,
+    /// T5-16: admission instant — TTFT is measured from here so queue wait
+    /// is honestly included in the metric.
+    admitted_at: std::time::Instant,
 }
 
 /// Pure alignment oracle for the serialized qwen4exp session. It deliberately
@@ -4763,6 +4914,65 @@ fn q4_reset_session(eng: &onyxine::qwen4exp::Q4Exp, sess: &mut Q4Session) {
 /// isolation, reset and checkpoint rewind before the plan is sent back to
 /// the HTTP handler, so response headers cannot promise a reuse that a later
 /// restore failure then silently turns into a reset.
+/// T5-16: graceful-drain shared state. One instance per server; handlers
+/// register their cancellation handles so the hard-timeout path can stop
+/// every in-flight generation at its next checkpoint — no q4_drive plumbing
+/// required, the existing T5-06 checkpoint machinery does the stopping.
+struct DrainState {
+    draining: std::sync::atomic::AtomicBool,
+    cancels: std::sync::Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
+    /// Trigger channel: signal handler, POST /shutdown and tests all fire
+    /// the same way; the orchestrator waits on the receiver side.
+    trigger: tokio::sync::watch::Sender<bool>,
+}
+
+impl DrainState {
+    fn new() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<bool>) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (
+            std::sync::Arc::new(Self {
+                draining: std::sync::atomic::AtomicBool::new(false),
+                cancels: std::sync::Mutex::new(Vec::new()),
+                trigger: tx,
+            }),
+            rx,
+        )
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Idempotent trigger — the first caller wins, later ones are noops,
+    /// so SIGINT plus POST /shutdown racing is harmless.
+    fn initiate(&self) {
+        self.draining.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.trigger.send(true);
+    }
+
+    fn register(&self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let mut guard = self.cancels.lock().unwrap();
+        // sweep dead weak refs so a long-running server does not accumulate
+        // one entry per completed request
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(std::sync::Arc::downgrade(cancel));
+    }
+
+    fn cancel_all(&self) {
+        let guard = self.cancels.lock().unwrap();
+        let mut n = 0;
+        for w in guard.iter() {
+            if let Some(c) = w.upgrade() {
+                c.store(true, std::sync::atomic::Ordering::Relaxed);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            eprintln!("[shutdown] cancel posted to {n} in-flight generation(s)");
+        }
+    }
+}
+
 fn q4_prepare_session(
     eng: &onyxine::qwen4exp::Q4Exp,
     sess: &mut Q4Session,
@@ -4899,6 +5109,9 @@ fn job_send_terminal(tx: &tokio::sync::mpsc::Sender<StreamMsg>, msg: StreamMsg) 
 enum EnginePhase {
     Loading,
     Ready,
+    /// T5-16: graceful drain in progress — /ready answers 503 so routers
+    /// shift traffic away while in-flight generations finish.
+    Draining,
     Failed(String),
 }
 
@@ -4907,6 +5120,7 @@ impl std::fmt::Display for EnginePhase {
         match self {
             EnginePhase::Loading => write!(f, "loading"),
             EnginePhase::Ready => write!(f, "ready"),
+            EnginePhase::Draining => write!(f, "draining"),
             EnginePhase::Failed(e) => write!(f, "failed: {e}"),
         }
     }
@@ -4947,6 +5161,14 @@ impl ServerHealth {
     fn tick(&self) {
         self.last_tick_unix_ms
             .store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Milliseconds since the last driver tick. Wall-clock derived — the
+    /// monotonic-source critique of the spec is noted in T5-01's own docs;
+    /// for a staleness gauge the wall-clock artifact is operationally
+    /// irrelevant (a clock jump makes the value wrong once, not dangerous).
+    fn heartbeat_age_ms(&self) -> u64 {
+        now_unix_ms().saturating_sub(self.last_tick_unix_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Heartbeat freshness bound. Ticks happen per streamed token and per
@@ -4991,6 +5213,7 @@ fn readiness_response(phase: &EnginePhase, fresh: bool, model_id: &str) -> (u16,
                 "error": "driver heartbeat stale — the engine thread is wedged or dead"
             }),
         ),
+        (EnginePhase::Draining, _) => (503, serde_json::json!({"status": "draining"})),
         (EnginePhase::Loading, _) => (503, serde_json::json!({"status": "loading"})),
         (EnginePhase::Failed(e), _) => (
             503,
@@ -5082,6 +5305,9 @@ struct Q4Server {
     q4_sessioned: bool,
     /// T5-16: metrics registry — None when the endpoint is disabled.
     metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>>,
+    /// T5-16: graceful-drain shared state — admission rejection, cancel
+    /// registry and the trigger /shutdown fires.
+    drain: std::sync::Arc<DrainState>,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -5117,6 +5343,8 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
     if sec.exit_on_fatal {
         spawn_fatal_exit_monitor(&health);
     }
+    let (drain, drain_rx) = DrainState::new();
+    let drain_health = health.clone();
     let driver_health = health.clone();
     let driver_metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>> = sec.metrics.clone();
     std::thread::Builder::new()
@@ -5190,10 +5418,23 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                     d.reset_state();
                 }
                 let tick = driver_health.clone();
+                // T5-16: ttft handles outside the unwind boundary — mistral5
+                // prefills from scratch every job, so the population is
+                // always the uncached one.
+                let ttft_first = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let ttft_first2 = ttft_first.clone();
+                let admitted_at = job.admitted_at;
+                let job_tx_stream = job.tx.clone();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    m5_drive(&w, &dtok, &mut ctx, &job.ids, &job.params, |bytes| {
+                    m5_drive(&w, &dtok, &mut ctx, &job.ids, &job.params, move |bytes| {
+                        let _ = ttft_first2.compare_exchange(
+                            0,
+                            admitted_at.elapsed().as_millis() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         tick.tick();
-                        job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
+                        job_send(&job_tx_stream, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
                     })
                 }));
                 dev = ctx.dev.take();
@@ -5205,6 +5446,10 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
                             use onyxine::serve_metrics::TokenKind as TK;
                             m.record_tokens(TK::Prompt, pt as u64);
                             m.record_tokens(TK::Completion, ct as u64);
+                            let ttft_ms = ttft_first.load(std::sync::atomic::Ordering::Relaxed);
+                            if ttft_ms > 0 {
+                                m.observe_ttft_seconds(ttft_ms as f64 / 1000.0, false);
+                            }
                         }
                         job_send_terminal(&job.tx, StreamMsg::Finish(finish));
                         // m5 sessions prefill every job from scratch — no
@@ -5246,9 +5491,10 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         continue_on_disconnect: sec.continue_on_disconnect,
         q4_sessioned: false,
         metrics: sec.metrics.clone(),
+        drain: drain.clone(),
     });
     let app = secured_app(
-        state,
+        state.clone(),
         host,
         &sec,
         get(live_q4),
@@ -5258,6 +5504,35 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         post(q4_completions),
         Some(anthropic_v1_routes().merge(responses_v1_routes())),
     );
+    // T5-16: drain orchestration — signals and POST /shutdown feed one
+    // trigger; the orchestrator drives phase/grace/cancel and then releases
+    // axum's graceful shutdown below.
+    if let Some(met) = &sec.metrics {
+        spawn_metrics_health_updater(met.clone(), drain_health.clone(), state.limiter.clone());
+    }
+    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs);
+    // /shutdown exposure rule: an unauthenticated kill switch on a network
+    // bind is a vulnerability, not a feature. Loopback-only binds may serve
+    // it open (the parent-GUI case); anything wider requires the api key —
+    // and when neither holds the route simply does not exist, with a loud
+    // startup warning instead of a silent refusal later.
+    let loopback_bind = host.starts_with("127.") || host == "localhost" || host == "::1";
+    let serve_shutdown = loopback_bind || sec.api_key.is_some();
+    let app = if serve_shutdown {
+        let mut shutdown_router = axum::Router::new()
+            .route("/shutdown", axum::routing::post(shutdown_q4))
+            .with_state(drain.clone());
+        if let Some(key) = &sec.api_key {
+            shutdown_router = shutdown_router.layer(axum::middleware::from_fn_with_state(
+                std::sync::Arc::new(key.clone()),
+                api_key_guard,
+            ));
+        }
+        app.merge(shutdown_router)
+    } else {
+        eprintln!("[shutdown] WARNING: non-loopback bind without --api-key — /shutdown endpoint disabled (OS signals still drain)");
+        app
+    };
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -5265,7 +5540,12 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
     let bound = listener.local_addr()?.port();
     write_port_file(&sec, bound);
     println!("[+] onyxine serving mistral5 on http://{host}:{bound} (serialized single session, devfull; /live + /ready honest)");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            axum_notify.notified().await;
+            eprintln!("[shutdown] listener closing — waiting for in-flight handlers");
+        })
+        .await?;
     Ok(())
 }
 
@@ -5448,6 +5728,8 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
     if sec.exit_on_fatal {
         spawn_fatal_exit_monitor(&health);
     }
+    let (drain, drain_rx) = DrainState::new();
+    let drain_health = health.clone();
     let driver_health = health.clone();
     let driver_metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>> = sec.metrics.clone();
     std::thread::Builder::new()
@@ -5524,8 +5806,18 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                 // plan or leave the port falsely healthy.
                 let tick = driver_health.clone();
                 let plan_tx = job.plan_tx.take();
+                // T5-16 ttft state hoisted outside the unwind boundary: the
+                // success arm below records it, so the handles must outlive
+                // the closure. plan_reused travels as an atomic for the same
+                // reason — the plan itself is born inside the closure.
+                let ttft_first = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let ttft_first2 = ttft_first.clone();
+                let admitted_at = job.admitted_at;
+                let plan_reused_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let plan_reused_atomic2 = plan_reused_atomic.clone();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let plan = q4_prepare_session(&eng, &mut sess, &job.ids, &job.session_key);
+                    plan_reused_atomic2.store(plan.reused as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(tx) = plan_tx {
                         // The handler may already be gone; that is not a job
                         // failure. Its cancel flag decides whether continuing
@@ -5548,9 +5840,18 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                             m.record_cache_reset();
                         }
                     }
-                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, plan, &driver_health, |bytes| {
+                    let job_tx_stream = job.tx.clone();
+                    q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, plan, &driver_health, move |bytes| {
+                        // T5-16: first emitted bytes ≈ first token — TTFT from
+                        // admission, queue wait honestly included
+                        let _ = ttft_first2.compare_exchange(
+                            0,
+                            admitted_at.elapsed().as_millis() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         tick.tick();
-                        job_send(&job.tx, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
+                        job_send(&job_tx_stream, StreamMsg::Text(String::from_utf8_lossy(bytes).to_string()))
                     }, move |id| {
                         if native_tap {
                             job_send(&tx2, StreamMsg::TokenId(id));
@@ -5565,6 +5866,11 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
                             m.record_tokens(TK::Completion, ct as u64);
                             if cached > 0 {
                                 m.record_tokens(TK::Cached, cached as u64);
+                                m.record_prefix_cache_hit();
+                            }
+                            let ttft_ms = ttft_first.load(std::sync::atomic::Ordering::Relaxed);
+                            if ttft_ms > 0 {
+                                m.observe_ttft_seconds(ttft_ms as f64 / 1000.0, plan_reused_atomic.load(std::sync::atomic::Ordering::Relaxed) > 0);
                             }
                         }
                         job_send_terminal(&job.tx, StreamMsg::Finish(finish));
@@ -5617,9 +5923,10 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         continue_on_disconnect: sec.continue_on_disconnect,
         q4_sessioned: true,
         metrics: sec.metrics.clone(),
+        drain: drain.clone(),
     });
     let app = secured_app(
-        state,
+        state.clone(),
         host,
         &sec,
         get(live_q4),
@@ -5629,6 +5936,35 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         post(q4_completions),
         Some(anthropic_v1_routes().merge(responses_v1_routes())),
     );
+    // T5-16: drain orchestration — signals and POST /shutdown feed one
+    // trigger; the orchestrator drives phase/grace/cancel and then releases
+    // axum's graceful shutdown below.
+    if let Some(met) = &sec.metrics {
+        spawn_metrics_health_updater(met.clone(), drain_health.clone(), state.limiter.clone());
+    }
+    let axum_notify = spawn_drain_orchestrator(drain.clone(), drain_rx, drain_health, sec.shutdown_grace_secs);
+    // /shutdown exposure rule: an unauthenticated kill switch on a network
+    // bind is a vulnerability, not a feature. Loopback-only binds may serve
+    // it open (the parent-GUI case); anything wider requires the api key —
+    // and when neither holds the route simply does not exist, with a loud
+    // startup warning instead of a silent refusal later.
+    let loopback_bind = host.starts_with("127.") || host == "localhost" || host == "::1";
+    let serve_shutdown = loopback_bind || sec.api_key.is_some();
+    let app = if serve_shutdown {
+        let mut shutdown_router = axum::Router::new()
+            .route("/shutdown", axum::routing::post(shutdown_q4))
+            .with_state(drain.clone());
+        if let Some(key) = &sec.api_key {
+            shutdown_router = shutdown_router.layer(axum::middleware::from_fn_with_state(
+                std::sync::Arc::new(key.clone()),
+                api_key_guard,
+            ));
+        }
+        app.merge(shutdown_router)
+    } else {
+        eprintln!("[shutdown] WARNING: non-loopback bind without --api-key — /shutdown endpoint disabled (OS signals still drain)");
+        app
+    };
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -5636,7 +5972,12 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
     let bound = listener.local_addr()?.port();
     write_port_file(&sec, bound);
     println!("[+] onyxine serving qwen4exp on http://{host}:{bound} (serialized single session, prefix reuse; /live + /ready honest)");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            axum_notify.notified().await;
+            eprintln!("[shutdown] listener closing — waiting for in-flight handlers");
+        })
+        .await?;
     Ok(())
 }
 
@@ -6286,15 +6627,50 @@ async fn q4_submit(
     // with the job; the guards below set it when the response future or the
     // SSE stream dies, which is how hyper reports a closed connection mid-
     // generation. --continue-on-disconnect opts out for background runs.
+    // T5-16 drain rule: a server in drain accepts nothing new — the 503
+    // carries Retry-After so well-behaved clients simply requeue elsewhere.
+    if state.drain.is_draining() {
+        let body = serde_json::json!({
+            "error": {
+                "message": "server is draining for shutdown — resubmit to another node or retry shortly",
+                "type": "server_draining",
+                "code": "draining"
+            }
+        });
+        use axum::response::IntoResponse as _;
+        let mut resp = (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+        resp.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("5"));
+        return Err(resp);
+    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.drain.register(&cancel);
     let mut params = params;
     if !state.continue_on_disconnect {
+        params.cancel = Some(cancel.clone());
+    } else {
+        // even in continue-on-disconnect mode the drain cancel must reach
+        // the job — the flag is no longer only about client liveness
         params.cancel = Some(cancel.clone());
     }
     // T5-03: admission before queueing. The permit's Drop is the release —
     // stream end, client disconnect and every error return all free the
     // budget, with no terminal-event wiring to forget.
-    let permit = state.limiter.admit(ids.len())?;
+    let permit = match state.limiter.admit(ids.len()) {
+        Ok(p) => {
+            if let Some(met) = &state.metrics {
+                met.record_queue_admitted();
+            }
+            p
+        }
+        Err(e) => {
+            if e.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+                if let Some(met) = &state.metrics {
+                    met.record_queue_rejected_429();
+                }
+            }
+            return Err(e);
+        }
+    };
     // Queue the job; concurrent requests serialize inside the channel in
     // arrival order. qwen4exp additionally receives a one-shot plan channel:
     // the driver computes key isolation/LCP/reset at dequeue time and the
@@ -6311,7 +6687,7 @@ async fn q4_submit(
     let ids_len = ids.len();
     if state
         .job_tx
-        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4, grammar_lark })
+        .send(Q4Job { ids, segments, params, tx, session_key, plan_tx, native_qwen4, grammar_lark, admitted_at: std::time::Instant::now() })
         .is_err()
     {
         return Err(error_driver_down("generation failed: driver thread is not running"));
@@ -9558,6 +9934,7 @@ mod t511_tests {
             continue_on_disconnect: false,
             q4_sessioned: true,
             metrics: None,
+            drain: DrainState::new().0,
         };
         let body = serde_json::json!({"messages":[{"role":"user","content":"a"}]});
         let segs = render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()).unwrap();
@@ -11075,6 +11452,7 @@ mod t514_tests {
             continue_on_disconnect: false,
             q4_sessioned: true,
             metrics: None,
+            drain: DrainState::new().0,
         });
         let app = secured_app(
             state,
@@ -11491,6 +11869,7 @@ mod t514_tests {
             continue_on_disconnect: false,
             q4_sessioned: true,
             metrics: None,
+            drain: DrainState::new().0,
         });
         let mut sec = ServeSecurity::default();
         sec.api_key = Some(key.to_string());
@@ -11592,6 +11971,7 @@ mod t514_tests {
             continue_on_disconnect: false,
             q4_sessioned: true,
             metrics: None,
+            drain: DrainState::new().0,
         });
         let app = secured_app(
             state,
@@ -12297,6 +12677,7 @@ mod t517_tests {
             continue_on_disconnect: false,
             q4_sessioned: true,
             metrics: Some(metrics.clone()),
+            drain: DrainState::new().0,
         });
         let sec = ServeSecurity {
             metrics: Some(metrics.clone()),
@@ -12379,6 +12760,167 @@ mod t517_tests {
         assert!(body.contains("onyxine_tokens_total{kind=\"prompt\"} 42\n"));
         assert!(body.contains("onyxine_inflight_requests 2\n"));
         assert!(body.starts_with("# HELP"), "prometheus exposition shape: {}", &body[..80.min(body.len())]);
+    }
+
+
+    // ---- T5-16 graceful drain contract tests --------------------------------
+
+    /// readiness mapping: Draining must answer 503 with a machine-consumable
+    /// status string — routers poll /ready to shift traffic during drain.
+    #[test]
+    fn readiness_draining_is_503() {
+        let (code, json) = readiness_response(&EnginePhase::Draining, true, "m");
+        assert_eq!(code, 503);
+        assert_eq!(json["status"], "draining");
+    }
+
+    /// The cancel registry: live cancels get set, dead weak refs are swept,
+    /// a second cancel_all on a completed generation is a silent no-op.
+    #[test]
+    fn drain_cancel_registry_semantics() {
+        let (drain, _rx) = DrainState::new();
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drain.register(&live);
+        {
+            let temp = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            drain.register(&temp);
+            drop(temp);
+        }
+        drain.cancel_all();
+        assert!(live.load(std::sync::atomic::Ordering::Relaxed), "live cancel must be set");
+        // dead ref swept at next register — vec never grows unbounded
+        let other = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drain.register(&other);
+        let guard = drain.cancels.lock().unwrap();
+        assert_eq!(guard.len(), 2, "dead weak ref swept, live + other remain");
+        assert!(guard.iter().all(|w| w.strong_count() > 0), "no dead refs retained");
+        // idempotent initiate: second trigger does not panic or error
+        drain.initiate();
+        drain.initiate();
+        assert!(drain.is_draining());
+    }
+
+    /// HTTP-level drain flow: POST /shutdown flips the server into rejection
+    /// mode — in-flight generation semantics belong to the orchestrator test,
+    /// but admission rejection is the q4_submit gate and must hold end-to-end.
+    #[tokio::test]
+    async fn shutdown_endpoint_rejects_new_generations() {
+        let tok = anthropic_fixture_tokenizer();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let turns: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_fake_q4_driver(job_rx, anthropic_fixture_tokenizer(), turns.clone(), prompts.clone());
+        let health = ServerHealth::new();
+        health.set_phase(EnginePhase::Ready);
+        let (drain, _rx) = DrainState::new();
+        let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+            tok: anthropic_fixture_tokenizer(),
+            bos: Some(1),
+            template: "qwen4".to_string(),
+            gguf_template: None,
+            job_tx,
+            model_id: "fake-qwen4".into(),
+            health,
+            limiter: std::sync::Arc::new(InflightLimiter::from_env()),
+            continue_on_disconnect: false,
+            q4_sessioned: true,
+            metrics: None,
+            drain: drain.clone(),
+        });
+        let app = secured_app(
+            state,
+            "127.0.0.1",
+            &ServeSecurity::default(),
+            axum::routing::get(live_q4),
+            axum::routing::get(ready_q4),
+            axum::routing::get(models_q4),
+            axum::routing::post(q4_chat_completions),
+            axum::routing::post(q4_completions),
+            Some(anthropic_v1_routes().merge(responses_v1_routes())),
+        );
+        // production merge shape: /shutdown carries the DrainState directly
+        let app = app.merge(
+            axum::Router::new()
+                .route("/shutdown", axum::routing::post(shutdown_q4))
+                .with_state(drain.clone()),
+        );
+
+        // baseline: a valid request is accepted before drain
+        let ids = anthropic_script_ids(&tok, "hi<|im_end|>");
+        turns.lock().unwrap().push_back(ids);
+        let ok_body = serde_json::json!({
+            "model": "fake-qwen4",
+            "max_output_tokens": 50,
+            "reasoning": {"effort": "none"},
+            "input": "say hi"
+        });
+        let (status, _j) = anthropic_roundtrip(app.clone(), responses_post(ok_body.clone())).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+
+        // fire the shutdown endpoint
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/shutdown")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, json) = anthropic_roundtrip(app.clone(), req).await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{json}");
+        assert_eq!(json["status"], "draining");
+        assert!(drain.is_draining(), "endpoint must flip the drain flag");
+
+        // the next generation request is rejected with 503 + retry-after
+        let req = responses_post(ok_body);
+        use tower::ServiceExt;
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+    }
+
+    /// Orchestrator scenario under paused time: after the trigger the phase
+    /// flips to Draining immediately, the grace window elapses without axum
+    /// release, and after the window the cancel registry fires and the axum
+    /// notify lands. No wall-clock dependence — tokio time is paused.
+    #[tokio::test(start_paused = true)]
+    async fn orchestrator_sequences_drain_phases() {
+        let (drain, rx) = DrainState::new();
+        let health = ServerHealth::new();
+        health.set_phase(EnginePhase::Ready);
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drain.register(&live);
+        let notify = spawn_drain_orchestrator(drain.clone(), rx, health.clone(), 15);
+
+        // nothing happens before the trigger
+        tokio::task::yield_now().await;
+        assert_eq!(health.phase(), EnginePhase::Ready);
+        assert!(!live.load(std::sync::atomic::Ordering::Relaxed));
+
+        drain.initiate();
+        // let the orchestrator task run — phase flips promptly
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            if health.phase() == EnginePhase::Draining {
+                break;
+            }
+        }
+        assert_eq!(health.phase(), EnginePhase::Draining, "phase must flip to draining");
+        // during the grace window the cancel must NOT fire
+        tokio::time::advance(std::time::Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(!live.load(std::sync::atomic::Ordering::Relaxed), "grace window must be honored");
+        // after the window: cancel fires and axum release lands
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            if live.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(live.load(std::sync::atomic::Ordering::Relaxed), "post-grace cancel must fire");
+        // axum notification is available (notified() returns immediately)
+        tokio::time::timeout(std::time::Duration::from_millis(10), notify.notified())
+            .await
+            .expect("axum shutdown release must arrive after grace");
     }
 
 }

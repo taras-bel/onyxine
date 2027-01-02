@@ -176,6 +176,19 @@ pub struct ServeMetrics {
     cache_resets: AtomicU64,
     prefill_seconds: Histogram,
     decode_seconds: Histogram,
+    /// TTFT split by whether the prompt reused the session cache — the two
+    /// populations differ by orders of magnitude and must never be averaged
+    /// into one meaningless histogram.
+    ttft_seconds_cached: Histogram,
+    ttft_seconds_fresh: Histogram,
+    queue_admitted: AtomicU64,
+    queue_rejected_429: AtomicU64,
+    prefix_cache_hits: AtomicU64,
+    /// engine phase machine mirrored for scrapers: 0=loading 1=ready
+    /// 2=draining 3=failed — updated by the health updater task, not at
+    /// render time, because the renderer owns no health handle.
+    engine_state: AtomicU64,
+    heartbeat_age_seconds: AtomicU64, // milliseconds, rendered as seconds
 }
 
 impl Default for ServeMetrics {
@@ -198,6 +211,13 @@ impl ServeMetrics {
             cache_resets: AtomicU64::new(0),
             prefill_seconds: Histogram::new(LATENCY_BUCKETS),
             decode_seconds: Histogram::new(LATENCY_BUCKETS),
+            ttft_seconds_cached: Histogram::new(LATENCY_BUCKETS),
+            ttft_seconds_fresh: Histogram::new(LATENCY_BUCKETS),
+            queue_admitted: AtomicU64::new(0),
+            queue_rejected_429: AtomicU64::new(0),
+            prefix_cache_hits: AtomicU64::new(0),
+            engine_state: AtomicU64::new(0),
+            heartbeat_age_seconds: AtomicU64::new(0),
         }
     }
 
@@ -265,6 +285,39 @@ impl ServeMetrics {
         self.decode_seconds.observe(secs);
     }
 
+    /// Time from job admission to first emitted token. `cached` marks
+    /// session-cache reuse (plan.reused > 0) — see the field comment for why
+    /// the populations stay separate.
+    pub fn observe_ttft_seconds(&self, secs: f64, cached: bool) {
+        if cached {
+            self.ttft_seconds_cached.observe(secs);
+        } else {
+            self.ttft_seconds_fresh.observe(secs);
+        }
+    }
+
+    pub fn record_queue_admitted(&self) {
+        self.queue_admitted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_queue_rejected_429(&self) {
+        self.queue_rejected_429.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_prefix_cache_hit(&self) {
+        self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_engine_state(&self, code: u64) {
+        self.engine_state.store(code, Ordering::Relaxed);
+    }
+
+    /// Age in milliseconds — stored as integer milliseconds because f64 is
+    /// not atomic; rendered back as fractional seconds.
+    pub fn set_heartbeat_age_ms(&self, ms: u64) {
+        self.heartbeat_age_seconds.store(ms, Ordering::Relaxed);
+    }
+
     /// Render the Prometheus text exposition format. Pure formatting over
     /// atomic loads — safe to call on a tokio worker, never blocks.
     pub fn render(&self) -> String {
@@ -312,7 +365,30 @@ impl ServeMetrics {
         out.push_str("# HELP onyxine_cache_resets_total Session-cache resets (isolation events)\n");
         out.push_str("# TYPE onyxine_cache_resets_total counter\n");
         out.push_str(&format!("onyxine_cache_resets_total {}\n", self.cache_resets.load(Ordering::Relaxed)));
-        for (name, h) in [("prefill", &self.prefill_seconds), ("decode", &self.decode_seconds)] {
+        out.push_str("# HELP onyxine_queue_admitted_total Jobs admitted to the generation queue\n");
+        out.push_str("# TYPE onyxine_queue_admitted_total counter\n");
+        out.push_str(&format!("onyxine_queue_admitted_total {}\n", self.queue_admitted.load(Ordering::Relaxed)));
+        out.push_str("# HELP onyxine_queue_rejected_429_total Jobs rejected by the inflight limiter\n");
+        out.push_str("# TYPE onyxine_queue_rejected_429_total counter\n");
+        out.push_str(&format!("onyxine_queue_rejected_429_total {}\n", self.queue_rejected_429.load(Ordering::Relaxed)));
+        out.push_str("# HELP onyxine_prefix_cache_hits_total Jobs that reused session-cache tokens\n");
+        out.push_str("# TYPE onyxine_prefix_cache_hits_total counter\n");
+        out.push_str(&format!("onyxine_prefix_cache_hits_total {}\n", self.prefix_cache_hits.load(Ordering::Relaxed)));
+        out.push_str("# HELP onyxine_engine_state Engine phase: 0=loading 1=ready 2=draining 3=failed\n");
+        out.push_str("# TYPE onyxine_engine_state gauge\n");
+        out.push_str(&format!("onyxine_engine_state {}\n", self.engine_state.load(Ordering::Relaxed)));
+        out.push_str("# HELP onyxine_driver_heartbeat_age_seconds Seconds since the last driver heartbeat\n");
+        out.push_str("# TYPE onyxine_driver_heartbeat_age_seconds gauge\n");
+        out.push_str(&format!(
+            "onyxine_driver_heartbeat_age_seconds {}\n",
+            self.heartbeat_age_seconds.load(Ordering::Relaxed) as f64 / 1000.0
+        ));
+        for (name, h) in [
+            ("prefill", &self.prefill_seconds),
+            ("decode", &self.decode_seconds),
+            ("ttft_cached", &self.ttft_seconds_cached),
+            ("ttft_fresh", &self.ttft_seconds_fresh),
+        ] {
             out.push_str(&format!("# HELP onyxine_{name}_seconds {name} phase latency distribution\n"));
             out.push_str(&format!("# TYPE onyxine_{name}_seconds histogram\n"));
             let mut cumulative = 0u64;

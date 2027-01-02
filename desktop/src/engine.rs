@@ -62,12 +62,46 @@ impl EngineState {
         })
     }
 
+    /// T5-16: graceful drain before the kill hammer. POSTs /shutdown on
+    /// loopback — the engine then stops admitting new work, finishes or
+    /// cancels in-flight generation and exits on its own with CUDA teardown
+    /// intact. We poll try_wait through the grace window and only fall back
+    /// to kill() when the process outlives it. Returns true when the child
+    /// exited by itself.
+    fn drain_child(c: &mut Child, port: u16) -> bool {
+        let url = format!("http://127.0.0.1:{port}/shutdown");
+        // best-effort POST: failure means the engine is already dead or too
+        // old to know the endpoint — either way the kill fallback covers it
+        let _ = ureq::post(&url)
+            .timeout(std::time::Duration::from_millis(1500))
+            .send_bytes(b"");
+        // grace is 15s server-side by default; 16s here covers it with slack
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(16);
+        loop {
+            match c.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+
     /// Kill the engine child without touching status — app-exit cleanup.
+    /// T5-16: even here the graceful path runs first — CUDA teardown on a
+    /// drained process is measurably cleaner than TerminateProcess, and the
+    /// common case (idle engine) exits within milliseconds.
     pub fn kill_child(&self) {
+        let port = self.status.lock().map(|s| s.port).unwrap_or(0);
         if let Ok(mut slot) = self.child.lock() {
             if let Some(mut c) = slot.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                if !Self::drain_child(&mut c, port) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
         }
     }
@@ -101,10 +135,13 @@ impl EngineState {
     }
 
     pub fn stop(&self) {
+        let port = self.status.lock().map(|s| s.port).unwrap_or(0);
         if let Ok(mut slot) = self.child.lock() {
             if let Some(mut c) = slot.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                if !Self::drain_child(&mut c, port) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
         }
         self.set_model(None, None);

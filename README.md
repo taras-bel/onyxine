@@ -188,6 +188,62 @@ Client-specific notes:
 - **cline** — not supported yet (its VS Code state format is unverified);
   the command says so honestly instead of guessing.
 
+## Observability and graceful shutdown
+
+The server optionally exposes Prometheus metrics on a **separate listener** —
+scrapes never queue behind generation on the main port:
+
+```
+onyxine serve --model model.gguf --metrics-port 9489
+# or a full bind: --metrics-addr 127.0.0.1:9489 (default when only the port is given)
+```
+
+`GET /metrics` on that listener serves Prometheus text exposition format.
+The listener does nothing else; scrape of `/metrics` itself never enters the
+request counters, so reading metrics does not change the metrics. Metric
+facts:
+
+- **Bounded label cardinality by construction** — `route` comes from a fixed
+  enum of endpoints, `code` from `{2xx,4xx,5xx,other}`, `err` from a fixed
+  error-class enum. Request ids, session keys, model paths and prompt text
+  cannot reach labels because no API accepts them.
+- **Series:** `onyxine_http_requests_total{route,code}`,
+  `onyxine_http_errors_total{err}`, `onyxine_tokens_total{kind=prompt|completion|cached}`,
+  `onyxine_queue_depth`, `onyxine_queue_admitted_total` /
+  `onyxine_queue_rejected_429_total`, `onyxine_inflight_requests`,
+  `onyxine_generation_active`, `onyxine_cache_resets_total`,
+  `onyxine_prefix_cache_hits_total`, `onyxine_engine_state`
+  (0=loading, 1=ready, 2=draining, 3=failed),
+  `onyxine_driver_heartbeat_age_seconds`, and the histograms
+  `onyxine_prefill_seconds` / `onyxine_decode_seconds` /
+  `onyxine_ttft_cached_seconds` / `onyxine_ttft_fresh_seconds`
+  (TTFT split by session-cache reuse — the populations differ too much to
+  average). Histogram buckets are cumulative and end in `le="+Inf"` whose
+  value equals `_count`, as Prometheus requires.
+- **Deliberately absent:** per-request or per-session series (cardinality),
+  VRAM expert-cache bytes (no accurate source — a wrong number is worse than
+  none), speculative-decoding counters (the path is not wired yet). When
+  those land they will appear here with real sources.
+
+Graceful drain — the server shuts down cleanly on `SIGINT`/`SIGTERM`/
+Ctrl-C **or** `POST /shutdown`:
+
+```
+curl -X POST http://127.0.0.1:8489/shutdown     # 202 {"status":"draining"}
+```
+
+The sequence: engine state flips to `draining` (`/ready` answers 503 so
+routers shift traffic), new generation requests are rejected with 503 +
+`Retry-After`, in-flight generations get the grace window
+(`--shutdown-grace-secs`, default 15), whatever remains is cancelled at its
+next checkpoint, then the HTTP listeners close and in-flight handlers
+finish. A hard watchdog exits with code 1 if a wedged driver outlives the
+window — a logged nonzero exit beats an immortal half-dead process.
+Endpoint exposure rule: on loopback binds `/shutdown` is open (the desktop
+GUI uses it — its stop path drains through the endpoint before any kill);
+on non-loopback binds it requires `--api-key` bearer auth, and without a
+key the route is not registered at all (OS signals always work regardless).
+
 ## Download & run
 
 Grab `onyxine-x86_64-windows.zip` from Releases, unpack anywhere:
