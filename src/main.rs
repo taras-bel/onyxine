@@ -1240,6 +1240,7 @@ fn main() -> Result<()> {
                 metrics: metrics_cfg.as_ref().map(|_| std::sync::Arc::new(onyxine::serve_metrics::ServeMetrics::new())),
                 metrics_cfg,
                 shutdown_grace_secs,
+                ctx,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -4031,6 +4032,10 @@ struct ServeSecurity {
     metrics: Option<std::sync::Arc<onyxine::serve_metrics::ServeMetrics>>,
     /// T5-16: grace window seconds for the drain sequence.
     shutdown_grace_secs: u64,
+    /// Configured context size — reported in `/v1/models` `x_onyxine.ctx`
+    /// so `onyxine connect` can enforce the agent-workload floor honestly
+    /// instead of always probing "unknown".
+    ctx: usize,
 }
 
 impl ServeSecurity {
@@ -4708,6 +4713,9 @@ async fn models_cont(
             "loaded": !matches!(phase, EnginePhase::Loading),
             "ready": ready,
             "status": phase.to_string(),
+            // connect probes this to enforce the agent-workload ctx floor —
+            // a number the server actually configured, not a guess
+            "ctx": state.ctx,
         }
     }))
 }
@@ -4733,6 +4741,9 @@ async fn models_q4(
             "loaded": !matches!(phase, EnginePhase::Loading),
             "ready": ready,
             "status": phase.to_string(),
+            // connect probes this to enforce the agent-workload ctx floor —
+            // a number the server actually configured, not a guess
+            "ctx": state.ctx,
         }
     }))
 }
@@ -5314,6 +5325,8 @@ struct Q4Server {
     /// T5-16: graceful-drain shared state — admission rejection, cancel
     /// registry and the trigger /shutdown fires.
     drain: std::sync::Arc<DrainState>,
+    /// Configured context size, reported in /v1/models for connect probing.
+    ctx: usize,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -5498,6 +5511,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str, s
         q4_sessioned: false,
         metrics: sec.metrics.clone(),
         drain: drain.clone(),
+        ctx: sec.ctx,
     });
     let app = secured_app(
         state.clone(),
@@ -5930,6 +5944,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str, s
         q4_sessioned: true,
         metrics: sec.metrics.clone(),
         drain: drain.clone(),
+        ctx: sec.ctx,
     });
     let app = secured_app(
         state.clone(),
@@ -9941,6 +9956,7 @@ mod t511_tests {
             q4_sessioned: true,
             metrics: None,
             drain: DrainState::new().0,
+            ctx: 131072,
         };
         let body = serde_json::json!({"messages":[{"role":"user","content":"a"}]});
         let segs = render_segments_resolved(&body, &state.template, state.gguf_template.as_ref()).unwrap();
@@ -11459,6 +11475,7 @@ mod t514_tests {
             q4_sessioned: true,
             metrics: None,
             drain: DrainState::new().0,
+            ctx: 131072,
         });
         let app = secured_app(
             state,
@@ -11876,6 +11893,7 @@ mod t514_tests {
             q4_sessioned: true,
             metrics: None,
             drain: DrainState::new().0,
+            ctx: 131072,
         });
         let mut sec = ServeSecurity::default();
         sec.api_key = Some(key.to_string());
@@ -11978,6 +11996,7 @@ mod t514_tests {
             q4_sessioned: true,
             metrics: None,
             drain: DrainState::new().0,
+            ctx: 131072,
         });
         let app = secured_app(
             state,
@@ -12684,6 +12703,7 @@ mod t517_tests {
             q4_sessioned: true,
             metrics: Some(metrics.clone()),
             drain: DrainState::new().0,
+            ctx: 131072,
         });
         let sec = ServeSecurity {
             metrics: Some(metrics.clone()),
@@ -12833,6 +12853,7 @@ mod t517_tests {
             q4_sessioned: true,
             metrics: None,
             drain: drain.clone(),
+            ctx: 131072,
         });
         let app = secured_app(
             state,
@@ -12927,6 +12948,24 @@ mod t517_tests {
         tokio::time::timeout(std::time::Duration::from_millis(10), notify.notified())
             .await
             .expect("axum shutdown release must arrive after grace");
+    }
+
+
+    /// /v1/models carries the configured context size in x_onyxine — the
+    /// probe path `onyxine connect` uses for the agent-workload floor.
+    #[tokio::test]
+    async fn models_reports_configured_ctx() {
+        let fx = anthropic_fixture();
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, json) = anthropic_roundtrip(fx.app, req).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert_eq!(json["x_onyxine"]["ctx"], 131072, "{json}");
+        // OpenAI shape intact — the extension must not crowd out the contract
+        assert!(json["data"][0]["id"].is_string(), "{json}");
     }
 
 }
