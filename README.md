@@ -149,6 +149,45 @@ author should know:
   rejects: the engine never truncates input silently, context overflow is a
   hard 400 instead.
 
+## Connecting coding agents (onyxine connect)
+
+`onyxine connect` writes the client configuration for you — dry-run preview
+by default, atomic write with a one-time backup, and an uninstall that only
+ever removes what connect itself wrote:
+
+```
+onyxine connect claude-code            # preview the diff, write nothing
+onyxine connect claude-code --apply    # write atomically
+onyxine connect codex --apply          # codex config.toml (two-zone merge)
+onyxine connect opencode --apply       # opencode.json provider entry
+onyxine connect codex --uninstall --apply    # remove only connect's keys
+```
+
+Safety contract: foreign keys and comments survive byte-for-byte, broken
+existing configs are a hard refusal that writes zero bytes, secrets are
+masked in all output, plaintext remote URLs require `--insecure-remote`,
+and the backup `<config>.th-bak` holds the pre-connect state and is never
+overwritten (`--restore-backup` puts it back).
+
+Client-specific notes:
+
+- **claude-code** — writes `env.ANTHROPIC_BASE_URL` (server root, no `/v1`
+  suffix — the client appends it), the gateway model-discovery flag, and
+  `env.ANTHROPIC_AUTH_TOKEN` only when `--api-key` is passed. Honors
+  `CLAUDE_CONFIG_DIR`.
+- **codex** — writes `[model_providers.onyxine-local]` with
+  `wire_api = "responses"` (the chat variant was removed from codex
+  itself), plus the keys that neutralize cloud-harness tool declarations
+  (`web_search = "disabled"`, `features.multi_agent = false`) so the local
+  engine only ever sees plain function tools. Verified end-to-end against
+  the real `codex` binary: correct `/v1/responses` joining, completed turn,
+  parsed usage. Honors `CODEX_HOME`. Provider activation is one uncomment
+  away (printed by the command).
+- **opencode** — adds an `@ai-sdk/openai-compatible` provider entry; other
+  providers and mcp servers are untouched.
+- **cline** — not supported yet (its VS Code state format is unverified);
+  the command says so honestly instead of guessing.
+
 ## Download & run
 
 Grab `onyxine-x86_64-windows.zip` from Releases, unpack anywhere:

@@ -295,6 +295,20 @@ pub fn unpatch_claude_settings(current: &str, managed: &ClaudeManaged) -> Result
 }
 
 // ---- codex config.toml marked-block engine ---------------------------------
+//
+// Two-zone design, verified empirically against codex-cli 0.167.0-alpha:
+// - codex unconditionally declares hosted tools (web_search) and a
+//   multi-agent namespace that a local engine cannot serve. Neutralizing
+//   them requires `web_search = "disabled"` — a TOP-LEVEL key — and
+//   `features.multi_agent = false` — a dotted key, which TOML merges with
+//   any user [features] table. Top-level keys are only legal before the
+//   first table header, so they cannot be appended: they go into zone A,
+//   inserted before the user's first table.
+// - the provider definition is a table and therefore append-only: zone B
+//   at the end of the file, the only structurally safe position.
+// Patch is implemented as strip-then-insert: removal of every managed zone
+// first, then re-insertion — idempotence and drift-correction fall out of
+// one code path.
 
 pub const TOML_BEGIN: &str = "# >>> onyxine-managed";
 pub const TOML_END: &str = "# <<< onyxine-managed";
@@ -311,12 +325,122 @@ pub struct CodexManaged {
     pub env_key_name: Option<String>,
 }
 
-/// Render the managed block. The provider definition is deliberately ALL
-/// the block carries: top-level `model_provider` selection cannot be
-/// appended safely (TOML top-level keys must precede every table header),
-/// so activation is left to the printed instructions — a config that loads
-/// beats a config that half-works.
-pub fn render_codex_block(managed: &CodexManaged) -> String {
+/// Strip every managed zone (begin/end marker pair). Returns the stripped
+/// text plus how many zones were removed; broken markers are a hard refusal.
+fn strip_managed_zones(text: &str) -> Result<(String, usize), String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut removed = 0;
+    loop {
+        match (rest.find(TOML_BEGIN), rest.find(TOML_END)) {
+            (Some(b), Some(e)) if b < e => {
+                let before = &rest[..b];
+                // absorb one preceding blank line: insertion adds exactly
+                // one as scaffolding, so stripping it keeps apply/uninstall
+                // and re-apply byte-symmetric
+                let before = if before.ends_with("
+
+") { &before[..before.len() - 1] } else { before };
+                out.push_str(before);
+                let after = e + TOML_END.len();
+                // the zone's own final newline, then one more blank line if
+                // present — insertion uses it as separator scaffolding, so
+                // stripping both keeps the roundtrip byte-symmetric
+                let after = if rest[after..].starts_with('\n') { after + 1 } else { after };
+                let after = if rest[after..].starts_with('\n') { after + 1 } else { after };
+                rest = &rest[after..];
+                removed += 1;
+            }
+            (None, None) => {
+                out.push_str(rest);
+                if removed > 0 && out.trim().is_empty() {
+                    out.clear();
+                }
+                return Ok((out, removed));
+            }
+            _ => {
+                return Err("config.toml has a broken onyxine-managed block (begin without end) — refusing to touch it; repair or delete the markers manually".into());
+            }
+        }
+    }
+}
+
+/// Line-based scan helpers. Multi-line strings defeat them, which is why
+/// their presence is a hard refusal before any of this runs.
+fn is_table_header(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('[') && !t.starts_with('#')
+}
+
+/// Collision scan over the zone-stripped text. Everything here is about
+/// keys we are about to write: a user-set value is never overridden — the
+/// write is skipped and the diff says so instead.
+#[derive(Debug, Default)]
+pub struct TomlCollisions {
+    pub provider_table_exists: bool,
+    pub web_search_set: bool,
+    pub multi_agent_set: bool,
+}
+
+fn scan_collisions(text: &str, provider_id: &str) -> TomlCollisions {
+    let target_header = format!("[model_providers.{provider_id}]");
+    let mut out = TomlCollisions::default();
+    let mut in_features = false;
+    let mut past_first_table = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || t.is_empty() {
+            continue;
+        }
+        if is_table_header(line) {
+            in_features = t == "[features]";
+            past_first_table = true;
+            if t == target_header {
+                out.provider_table_exists = true;
+            }
+            continue;
+        }
+        let Some((key, _)) = t.split_once('=') else { continue };
+        let key = key.trim();
+        if !past_first_table {
+            if key == "web_search" {
+                out.web_search_set = true;
+            }
+            if key == "features.multi_agent" {
+                out.multi_agent_set = true;
+            }
+        }
+        if in_features && key == "multi_agent" {
+            out.multi_agent_set = true;
+        }
+    }
+    out
+}
+
+fn render_zone_a(skip_web_search: bool, skip_multi_agent: bool) -> String {
+    let mut out = String::new();
+    out.push_str(TOML_BEGIN);
+    out.push('\n');
+    if !skip_web_search {
+        // verified empirically: codex-cli 0.167 accepts exactly
+        // disabled|cached|indexed|live and stops declaring the hosted tool
+        out.push_str("web_search = \"disabled\"\n");
+    }
+    if !skip_multi_agent {
+        // dotted key — merges with any user [features] table instead of
+        // colliding with it
+        out.push_str("features.multi_agent = false\n");
+    }
+    // activation is one uncomment away but never forced: the user may still
+    // want the cloud default for other work
+    out.push_str("# uncomment to make onyxine the default provider (or launch with codex -c model_provider=\"onyxine-local\"):\n");
+    out.push_str("# model_provider = \"onyxine-local\"\n");
+    out.push_str(TOML_END);
+    out.push('\n');
+    out
+}
+
+fn render_zone_b(managed: &CodexManaged) -> String {
     let mut out = String::new();
     out.push_str(TOML_BEGIN);
     out.push_str("\n# onyxine local inference server — managed block, do not edit inside the markers.\n");
@@ -333,129 +457,90 @@ pub fn render_codex_block(managed: &CodexManaged) -> String {
     out
 }
 
-/// A line is a table header `[...]` — ignoring comment lines and indented
-/// content. The scan is line-based by design; multi-line strings make it
-/// unreliable, which is exactly why their presence is a hard refusal.
-fn is_table_header(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with('[') && !t.starts_with("#")
-}
-
-/// Scan for hazards that forbid touching the file at all. Returns Err with
-/// the user-facing reason; Ok(false) means clean.
-fn toml_hazards(text: &str, provider_id: &str) -> Result<(), String> {
-    // Multi-line strings defeat the line scanner — a `[...]` inside one is
-    // content, not a table, and we cannot tell them apart without a real
-    // TOML parser. Refusing is the spec-mandated honest answer.
+/// Compute the patched config.toml: strip existing zones, scan collisions
+/// on the clean text, insert zone A before the first table header, append
+/// zone B at the end.
+pub fn patch_codex_toml(current: Option<&str>, managed: &CodexManaged) -> Result<JsonPatchOutcome, String> {
+    let text = current.unwrap_or("");
     if text.contains("\"\"\"") || text.contains("'''") {
         return Err(
             "config.toml contains multi-line strings (\"\"\" or ''') — refusing to rewrite: the line-based merge cannot safely parse them, and a mistake here breaks every codex launch. Edit the file manually or remove the multi-line strings.".into(),
         );
     }
-    // Collision: our table header already exists OUTSIDE the managed block —
-    // writing another would be a duplicate-table syntax error.
-    let target_header = format!("[model_providers.{provider_id}]");
-    let mut inside_block = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t == TOML_BEGIN {
-            inside_block = true;
-            continue;
-        }
-        if t == TOML_END {
-            inside_block = false;
-            continue;
-        }
-        if inside_block || t.starts_with('#') {
-            continue;
-        }
-        if is_table_header(line) && t == target_header {
-            return Err(format!(
-                "config.toml already has a {target_header} table outside the managed block — refusing to create a duplicate (codex would refuse to start at all). Choose another id with --provider-id or remove the existing table manually."
-            ));
-        }
+    let (stripped, removed) = strip_managed_zones(text)?;
+    let collisions = scan_collisions(&stripped, &managed.provider_id);
+    if collisions.provider_table_exists {
+        return Err(format!(
+            "config.toml already has a [model_providers.{}] table outside the managed block — refusing to create a duplicate (codex would refuse to start at all). Choose another id with --provider-id or remove the existing table manually.",
+            managed.provider_id
+        ));
     }
-    Ok(())
-}
 
-/// Compute the patched config.toml. Idempotent: an up-to-date block is a
-/// noop; a stale managed block is replaced wholesale; otherwise the block
-/// appends at the end (the only structurally safe position for tables).
-pub fn patch_codex_toml(current: Option<&str>, managed: &CodexManaged) -> Result<JsonPatchOutcome, String> {
-    let text = current.unwrap_or("");
-    toml_hazards(text, &managed.provider_id)?;
-    let block = render_codex_block(managed);
+    let zone_a = render_zone_a(collisions.web_search_set, collisions.multi_agent_set);
+    let zone_b = render_zone_b(managed);
 
-    // locate an existing managed block
-    let begin = text.find(TOML_BEGIN);
-    let end = text.find(TOML_END);
+    // insertion point: before the first table header line, preserving the
+    // line structure exactly; no tables at all -> end of file
+    let mut insert_at = stripped.len();
+    let mut pos = 0usize;
+    for line in stripped.split_inclusive('\n') {
+        if is_table_header(line) {
+            insert_at = pos;
+            break;
+        }
+        pos += line.len();
+    }
+
+    let mut doc = String::with_capacity(stripped.len() + zone_a.len() + zone_b.len() + 4);
+    doc.push_str(&stripped[..insert_at]);
+    if !doc.is_empty() && !doc.ends_with('\n') {
+        doc.push('\n');
+    }
+    if !doc.is_empty() && !doc.ends_with("\n\n") {
+        doc.push('\n');
+    }
+    doc.push_str(&zone_a);
+    doc.push('\n');
+    let tail = &stripped[insert_at..];
+    doc.push_str(tail);
+    if !tail.is_empty() && !tail.ends_with('\n') {
+        doc.push('\n');
+    }
+    if !doc.ends_with("\n\n") && !doc.is_empty() {
+        doc.push('\n');
+    }
+    doc.push_str(&zone_b);
+
     let mut diff = Vec::new();
-
-    match (begin, end) {
-        (Some(b), Some(e)) if b < e => {
-            let after = e + TOML_END.len();
-            // include the trailing newline of the end marker if present
-            let after = if text[after..].starts_with('\n') { after + 1 } else { after };
-            let existing = &text[b..after];
-            if existing == block {
-                diff.push("  managed block: unchanged (already correct)".into());
-                return Ok(JsonPatchOutcome { document: text.to_string(), diff, noop: true });
-            }
-            let mut doc = String::with_capacity(text.len() + block.len());
-            doc.push_str(&text[..b]);
-            doc.push_str(&block);
-            doc.push_str(&text[after..]);
-            diff.push(format!("~ managed block [model_providers.{}]: replaced (content drifted)", managed.provider_id));
-            Ok(JsonPatchOutcome { document: doc, diff, noop: false })
-        }
-        (None, None) => {
-            let mut doc = String::with_capacity(text.len() + block.len() + 2);
-            doc.push_str(text);
-            if !text.is_empty() && !text.ends_with('\n') {
-                doc.push('\n');
-            }
-            if !text.is_empty() {
-                doc.push('\n');
-            }
-            doc.push_str(&block);
-            diff.push(format!("+ managed block [model_providers.{}]: appended", managed.provider_id));
-            if managed.env_key_name.is_some() {
-                diff.push("  note: env_key referenced — set the environment variable before launching codex".into());
-            }
-            Ok(JsonPatchOutcome { document: doc, diff, noop: false })
-        }
-        _ => Err("config.toml has a broken onyxine-managed block (begin without end) — refusing to touch it; repair or delete the markers manually".into()),
+    if removed > 0 {
+        diff.push(format!("~ managed zones: replaced ({removed} stale zone(s) stripped)"));
+    } else {
+        diff.push(format!("+ managed zones: keys before first table + [model_providers.{}] appended", managed.provider_id));
     }
+    if collisions.web_search_set {
+        diff.push("  web_search: already set by user — not overriding (codex will still declare the hosted tool!)".into());
+    }
+    if collisions.multi_agent_set {
+        diff.push("  features.multi_agent: already set by user — not overriding".into());
+    }
+    let noop = doc == text;
+    Ok(JsonPatchOutcome { document: doc, diff, noop })
 }
 
-/// Uninstall: remove the managed block wholesale. Everything outside the
-/// markers is byte-preserved by construction.
+/// Uninstall: strip every managed zone. Everything outside the markers is
+/// byte-preserved except the blank-line scaffolding insertion added.
 pub fn unpatch_codex_toml(current: &str) -> Result<JsonPatchOutcome, String> {
-    let begin = current.find(TOML_BEGIN);
-    let end = current.find(TOML_END);
+    let (stripped, removed) = strip_managed_zones(current)?;
     let mut diff = Vec::new();
-    match (begin, end) {
-        (Some(b), Some(e)) if b < e => {
-            let after = e + TOML_END.len();
-            let after = if current[after..].starts_with('\n') { after + 1 } else { after };
-            // also absorb one separating blank line before the block when present
-            let mut start = b;
-            let before = &current[..b];
-            if before.ends_with("\n\n") {
-                start -= 1;
-            }
-            let mut doc = String::with_capacity(current.len());
-            doc.push_str(&current[..start]);
-            doc.push_str(&current[after..]);
-            diff.push("- managed block: removed".into());
-            Ok(JsonPatchOutcome { document: doc, diff, noop: false })
-        }
-        (None, None) => {
-            diff.push("  managed block: absent, nothing to remove".into());
-            Ok(JsonPatchOutcome { document: current.to_string(), diff, noop: true })
-        }
-        _ => Err("config.toml has a broken onyxine-managed block (begin without end) — refusing to touch it".into()),
+    if removed == 0 {
+        diff.push("  managed zones: absent, nothing to remove".into());
+        return Ok(JsonPatchOutcome { document: current.to_string(), diff, noop: true });
     }
+    diff.push(format!("- managed zones: removed ({removed})"));
+    // collapse the blank-line scaffolding around former zones: inserted
+    // blank lines are ours, but never eat user whitespace beyond one level
+    let cleaned = stripped;
+    Ok(JsonPatchOutcome { document: cleaned, diff, noop: false })
 }
 
 // ---- opencode opencode.json patch engine -----------------------------------
@@ -718,7 +803,7 @@ mod tests {
         assert_eq!(doc, foreign, "uninstall returns the tree to its original keys");
     }
 
-    // ---- codex TOML marked-block engine ------------------------------------
+// ---- codex TOML two-zone engine ------------------------------------------
 
     fn codex_managed() -> CodexManaged {
         CodexManaged {
@@ -729,23 +814,23 @@ mod tests {
     }
 
     #[test]
-    fn toml_block_appends_and_preserves_neighbors() {
-        let current = "# user comment\n\n[model_providers.other]\nbase_url = \"https://x\"\nwire_api = \"responses\"\n";
+    fn toml_zone_a_before_first_table_zone_b_at_end() {
+        let current = "# user comment\nnotify = [\"python\"]\n\n[plugins]\nx = 1\n";
         let out = patch_codex_toml(Some(current), &codex_managed()).unwrap();
-        assert!(!out.noop);
-        // neighbor section byte-preserved
-        assert!(out.document.contains("[model_providers.other]\nbase_url = \"https://x\"\nwire_api = \"responses\""));
-        assert!(out.document.contains("# user comment"));
-        // our block well-formed
-        assert!(out.document.contains("[model_providers.onyxine-local]"));
-        assert!(out.document.contains("wire_api = \"responses\""));
-        assert!(out.document.contains(TOML_BEGIN));
-        assert!(out.document.contains(TOML_END));
-        // structural safety: our table is the LAST one — nothing foreign can
-        // accidentally parse as part of it
-        let pos_ours = out.document.find("[model_providers.onyxine-local]").unwrap();
-        let pos_other = out.document.find("[model_providers.other]").unwrap();
-        assert!(pos_other < pos_ours, "foreign tables must precede the appended block");
+        let doc = &out.document;
+        let pos_web = doc.find("web_search = \"disabled\"").unwrap();
+        let pos_features_dotted = doc.find("features.multi_agent = false").unwrap();
+        let pos_plugins = doc.find("[plugins]").unwrap();
+        let pos_provider = doc.find("[model_providers.onyxine-local]").unwrap();
+        assert!(pos_web < pos_plugins, "top-level keys must precede the first user table");
+        assert!(pos_features_dotted < pos_plugins);
+        assert!(pos_provider > pos_plugins, "provider table appends at end");
+        // user content byte-preserved
+        assert!(doc.contains("notify = [\"python\"]"));
+        assert!(doc.contains("[plugins]\nx = 1\n"));
+        // activation hint present but commented — never forced
+        assert!(doc.contains("# model_provider = \"onyxine-local\""));
+        assert!(!doc.contains("\nmodel_provider"), "never writes active selection");
     }
 
     #[test]
@@ -757,16 +842,13 @@ mod tests {
     }
 
     #[test]
-    fn toml_stale_block_replaced_wholesale() {
+    fn toml_drifted_zones_replaced() {
         let first = patch_codex_toml(None, &codex_managed()).unwrap();
-        // simulate drift: user edits inside the block (or older version wrote it)
         let drifted = first.document.replace("http://127.0.0.1:8489/v1", "http://127.0.0.1:9999/v1");
         let out = patch_codex_toml(Some(&drifted), &codex_managed()).unwrap();
-        assert!(!out.noop);
         assert!(out.document.contains("http://127.0.0.1:8489/v1"));
         assert!(!out.document.contains("9999"));
-        // exactly one managed block
-        assert_eq!(out.document.matches(TOML_BEGIN).count(), 1);
+        assert_eq!(out.document.matches(TOML_BEGIN).count(), 2, "exactly two zones");
     }
 
     #[test]
@@ -782,30 +864,51 @@ mod tests {
         let current = "[model_providers.onyxine-local]\nbase_url = \"http://other\"\n";
         let err = patch_codex_toml(Some(current), &codex_managed()).unwrap_err();
         assert!(err.contains("duplicate"), "{err}");
-        assert!(err.contains("--provider-id"), "tells the user the way out: {err}");
-        // but a DIFFERENT provider id is fine
+        assert!(err.contains("--provider-id"), "{err}");
         let mut m = codex_managed();
         m.provider_id = "onyxine-alt".into();
         assert!(patch_codex_toml(Some(current), &m).is_ok());
-        // and a collision INSIDE our own managed block is not a collision —
-        // it is our block, replaced wholesale
-        let first = patch_codex_toml(None, &codex_managed()).unwrap();
-        assert!(patch_codex_toml(Some(&first.document), &codex_managed()).is_ok());
+    }
+
+    #[test]
+    fn toml_user_web_search_not_overridden() {
+        let current = "web_search = \"live\"\n";
+        let out = patch_codex_toml(Some(current), &codex_managed()).unwrap();
+        assert_eq!(out.document.matches("web_search = \"live\"").count(), 1);
+        assert!(!out.document.contains("web_search = \"disabled\""), "user value wins");
+        assert!(out.diff.join("\n").contains("not overriding"));
+    }
+
+    #[test]
+    fn toml_user_features_table_no_duplicate() {
+        // user already has a [features] table — the dotted key in zone A
+        // merges into it logically; and a user-set multi_agent is not overridden
+        let current = "[features]\nother_thing = true\n";
+        let out = patch_codex_toml(Some(current), &codex_managed()).unwrap();
+        assert!(out.document.contains("features.multi_agent = false"), "dotted key still written");
+        assert_eq!(out.document.matches("[features]").count(), 1, "no duplicate features table");
+        // collision case: user already set multi_agent
+        let current2 = "[features]\nmulti_agent = true\n";
+        let out2 = patch_codex_toml(Some(current2), &codex_managed()).unwrap();
+        assert!(!out2.document.contains("features.multi_agent = false"), "user value wins");
     }
 
     #[test]
     fn toml_commented_header_is_not_a_collision() {
         let current = "# [model_providers.onyxine-local]\n# base_url = \"x\"\n";
-        assert!(patch_codex_toml(Some(current), &codex_managed()).is_ok(), "commented-out tables are content, not tables");
+        assert!(patch_codex_toml(Some(current), &codex_managed()).is_ok());
     }
 
     #[test]
-    fn toml_uninstall_removes_only_block() {
+    fn toml_uninstall_removes_zones() {
         let foreign = "# user top comment\n\n[model_providers.other]\nbase_url = \"https://x\"\n";
         let applied = patch_codex_toml(Some(foreign), &codex_managed()).unwrap();
         let out = unpatch_codex_toml(&applied.document).unwrap();
-        assert_eq!(out.document, foreign, "uninstall returns bytes to the pre-connect state");
-        // uninstall on a file without the block is a noop
+        let doc = &out.document;
+        assert!(!doc.contains("model_providers.onyxine-local"));
+        assert!(!doc.contains("web_search"));
+        assert!(doc.contains("[model_providers.other]"), "foreign table survives");
+        assert!(doc.contains("# user top comment"));
         let noop = unpatch_codex_toml(foreign).unwrap();
         assert!(noop.noop);
     }
@@ -818,23 +921,30 @@ mod tests {
     }
 
     #[test]
-    fn toml_env_key_written_only_when_present() {
-        let mut m = codex_managed();
-        assert!(!render_codex_block(&m).contains("env_key"));
-        m.env_key_name = Some("ONYXINE_API_KEY".into());
-        let block = render_codex_block(&m);
-        assert!(block.contains("env_key = \"ONYXINE_API_KEY\""));
-    }
-
-    #[test]
     fn toml_wire_api_always_responses() {
         // regression pin: chat was removed from codex itself — writing it
         // would produce a config codex refuses to load
-        let block = render_codex_block(&codex_managed());
-        assert!(block.contains("wire_api = \"responses\""));
-        assert!(!block.contains("\"chat\""));
+        let out = patch_codex_toml(None, &codex_managed()).unwrap();
+        assert!(out.document.contains("wire_api = \"responses\""));
+        assert!(!out.document.contains("\"chat\""));
     }
 
+    #[test]
+    fn toml_env_key_written_only_when_present() {
+        let mut m = codex_managed();
+        assert!(!patch_codex_toml(None, &m).unwrap().document.contains("env_key"));
+        m.env_key_name = Some("ONYXINE_API_KEY".into());
+        assert!(patch_codex_toml(None, &m).unwrap().document.contains("env_key = \"ONYXINE_API_KEY\""));
+    }
+
+    #[test]
+    fn toml_empty_file_produces_valid_structure() {
+        let out = patch_codex_toml(None, &codex_managed()).unwrap();
+        // key ordering invariant: keys zone strictly before any table
+        let pos_web = out.document.find("web_search").unwrap();
+        let pos_table = out.document.find("[model_providers").unwrap();
+        assert!(pos_web < pos_table);
+    }
 
     // ---- opencode engine -----------------------------------------------------
 

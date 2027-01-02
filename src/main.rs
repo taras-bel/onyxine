@@ -950,7 +950,7 @@ fn connect_flow(opts: &ConnectOpts) -> Result<Vec<String>> {
         }
         ConnectAgent::Codex => {
             out.push(format!(
-                "activation: codex does not select custom providers automatically — add `model_provider = \"{}\"` to the TOP of config.toml (before the first table) or launch with `codex -c model_provider=\"{}\"`",
+                "activation: uncomment the `# model_provider = \"{}\"` line at the top of config.toml to make onyxine the default, or launch with `codex -c model_provider=\"{}\"` — the hosted-tool neutralizers (web_search/features.multi_agent) are already written",
                 opts.provider_id, opts.provider_id
             ));
             if opts.api_key.is_some() {
